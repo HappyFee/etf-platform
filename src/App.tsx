@@ -564,28 +564,27 @@ export function App() {
     () => buildDataQualityReport(dataset.bars, dataset.profiles),
     [dataset]
   );
+  const showBacktestReport = activeTab === "overview";
   const robustness = useMemo(
-    () =>
-      buildRobustnessReport({
+    () => showBacktestReport ? buildRobustnessReport({
         bars: dataset.bars,
         profiles: dataset.profiles,
         config: deferredConfig,
         strategyBook: deferredStrategies,
         universeSnapshots: dataset.universeSnapshots
-      }),
-    [dataset, deferredConfig, deferredStrategies]
+      }) : undefined,
+    [showBacktestReport, dataset, deferredConfig, deferredStrategies]
   );
   const validation = useMemo(
-    () =>
-      buildValidationReport({
+    () => showBacktestReport ? buildValidationReport({
         bars: dataset.bars,
         profiles: dataset.profiles,
         config: deferredConfig,
         strategyBook: deferredStrategies,
         universeSnapshots: dataset.universeSnapshots,
         result
-      }),
-    [result, dataset, deferredConfig, deferredStrategies]
+      }) : undefined,
+    [showBacktestReport, result, dataset, deferredConfig, deferredStrategies]
   );
   const isDemoDataset = dataset.source.startsWith("demo");
   const symbolCoverage =
@@ -911,7 +910,7 @@ export function App() {
         </div>}
         <div className={resultsPending && activeTab !== "lab"
           ? "workspace-content workspace-content--pending" : "workspace-content"}>
-        {activeTab === "overview" && (
+        {showBacktestReport && robustness && validation && (
           <Dashboard
             archive={
               <BacktestArchive
@@ -938,6 +937,7 @@ export function App() {
             profiles={dataset.profiles}
             strategies={strategies}
             onChange={updateActiveStrategy}
+            onViewBacktest={() => navigateTo("overview")}
           />
         )}
         {activeTab === "factors" && <FactorLibrary config={config} />}

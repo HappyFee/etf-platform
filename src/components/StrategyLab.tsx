@@ -1,5 +1,6 @@
-import { Copy, ListChecks, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ArrowRight, Copy, ListChecks, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import { RotationRulesEditor } from "./RotationRulesEditor";
 import {
   defaultBenchmarkSymbol,
@@ -137,6 +138,26 @@ function ExecutionSettingsControls({
 
   return (
     <div className="control-grid execution-grid">
+      <label>
+        交易成本 bps
+        <input
+          max={50}
+          min={0}
+          type="number"
+          value={config.transactionCostBps}
+          onChange={(event) =>
+            onChange({
+              ...config,
+              transactionCostBps: boundedNumber(
+                Number(event.target.value),
+                config.transactionCostBps,
+                0,
+                50
+              )
+            })
+          }
+        />
+      </label>
       <label>
         成交时点
         <select
@@ -476,12 +497,29 @@ function updateComponentWeight(
   };
 }
 
+type SettingsView = "rules" | "universe" | "factors" | "backtest";
+
+function SettingsPanel({ id, active, children }: {
+  id: SettingsView;
+  active: SettingsView;
+  children: ReactNode;
+}) {
+  return (
+    <div className="settings-panel" id={`settings-${id}`} hidden={id !== active}
+      role="region" aria-labelledby={`settings-button-${id}`}>
+      {children}
+    </div>
+  );
+}
+
 function BaseStrategyEditor({
+  view,
   config,
   result,
   profiles,
   onChange
 }: {
+  view: SettingsView;
   config: BaseStrategyConfig;
   result: BacktestResult;
   profiles: EtfProfile[];
@@ -529,9 +567,9 @@ function BaseStrategyEditor({
     );
   }, [etfQuery, profiles]);
 
-  return (
+  const rules = (
     <>
-      <Section title="组合规则">
+      <Section title="调仓与仓位">
         <div className="control-grid">
           <label>
             策略名称
@@ -540,11 +578,6 @@ function BaseStrategyEditor({
               onChange={(event) => onChange({ ...config, name: event.target.value })}
             />
           </label>
-          <BacktestSettingsControls
-            config={config}
-            onChange={onChange}
-            profiles={profiles}
-          />
           <label>
             调仓频率
             <select
@@ -678,26 +711,6 @@ function BaseStrategyEditor({
               <option value="score">{config.rotationRules?.enabled ? "按排名" : "按得分"}</option>
               <option value="fixed">固定比例</option>
             </select>
-          </label>
-          <label>
-            交易成本 bps
-            <input
-              max={50}
-              min={0}
-              type="number"
-              value={config.transactionCostBps}
-              onChange={(event) =>
-                onChange({
-                  ...config,
-                  transactionCostBps: boundedNumber(
-                    Number(event.target.value),
-                    config.transactionCostBps,
-                    0,
-                    50
-                  )
-                })
-              }
-            />
           </label>
           <label>
             最大单仓
@@ -834,14 +847,10 @@ function BaseStrategyEditor({
       </Section>
 
       <RotationRulesEditor config={config} onChange={onChange} />
-
-      <Section
-        title="成交模型"
-        action={<span className="section-note">T+1 · 单笔佣金 · 成交约束</span>}
-      >
-        <ExecutionSettingsControls config={config} onChange={onChange} />
-      </Section>
-
+    </>
+  );
+  const universe = (
+    <>
       <Section
         title="ETF 池"
         action={
@@ -1142,7 +1151,10 @@ function BaseStrategyEditor({
           </div>
         )}
       </Section>
-
+    </>
+  );
+  const factors = (
+    <>
       {!config.rotationRules?.enabled && <Section
         title="因子权重与参数"
         action={
@@ -1423,17 +1435,23 @@ function BaseStrategyEditor({
       </Section>
     </>
   );
+
+  return (
+    <>
+      <SettingsPanel id="rules" active={view}>{rules}</SettingsPanel>
+      <SettingsPanel id="universe" active={view}>{universe}</SettingsPanel>
+      <SettingsPanel id="factors" active={view}>{factors}</SettingsPanel>
+    </>
+  );
 }
 
 function CompositeStrategyEditor({
   config,
-  profiles,
   strategies,
   result,
   onChange
 }: {
   config: CompositeStrategyConfig;
-  profiles: EtfProfile[];
   strategies: StrategyConfig[];
   result: BacktestResult;
   onChange: (config: StrategyConfig) => void;
@@ -1454,39 +1472,7 @@ function CompositeStrategyEditor({
               onChange={(event) => onChange({ ...config, name: event.target.value })}
             />
           </label>
-          <BacktestSettingsControls
-            config={config}
-            onChange={onChange}
-            profiles={profiles}
-          />
-          <label>
-            交易成本 bps
-            <input
-              max={50}
-              min={0}
-              type="number"
-              value={config.transactionCostBps}
-              onChange={(event) =>
-                onChange({
-                  ...config,
-                  transactionCostBps: boundedNumber(
-                    Number(event.target.value),
-                    config.transactionCostBps,
-                    0,
-                    50
-                  )
-                })
-              }
-            />
-          </label>
         </div>
-      </Section>
-
-      <Section
-        title="组合层成交模型"
-        action={<span className="section-note">组合再平衡成本</span>}
-      >
-        <ExecutionSettingsControls config={config} onChange={onChange} />
       </Section>
 
       <Section
@@ -1560,37 +1546,87 @@ function CompositeStrategyEditor({
   );
 }
 
+const baseViews: { id: SettingsView; label: string }[] = [
+  { id: "rules", label: "策略规则" },
+  { id: "universe", label: "ETF 池" },
+  { id: "factors", label: "因子与筛选" },
+  { id: "backtest", label: "回测设置" }
+];
+
 export function StrategyLab({
   config,
   result,
   profiles,
   strategies,
-  onChange
+  onChange,
+  onViewBacktest
 }: {
   config: StrategyConfig;
   result: BacktestResult;
   profiles: EtfProfile[];
   strategies: StrategyConfig[];
   onChange: (config: StrategyConfig) => void;
+  onViewBacktest?: () => void;
 }) {
+  const [view, setView] = useState<SettingsView>("rules");
+  const isComposite = config.kind === "composite";
+  const views = isComposite
+    ? [{ id: "rules" as const, label: "组合配置" }, baseViews[3]]
+    : baseViews;
+  const activeView = views.some(({ id }) => view === id) ? view : "rules";
+
   return (
     <div className="lab-grid">
-      {config.kind === "composite" ? (
-        <CompositeStrategyEditor
-          config={config}
-          onChange={onChange}
-          profiles={profiles}
-          result={result}
-          strategies={strategies}
-        />
+      <div className="settings-toolbar">
+        <nav className="settings-nav" aria-label="策略配置分区">
+          {views.map(({ id, label }) => (
+            <button
+              aria-controls={`settings-${id}`}
+              aria-current={activeView === id ? "true" : undefined}
+              className="settings-nav__button"
+              id={`settings-button-${id}`}
+              key={id}
+              onClick={() => setView(id)}
+              type="button"
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+        {onViewBacktest && (
+          <button className="settings-backtest-action" onClick={onViewBacktest} type="button">
+            查看回测结果 <ArrowRight size={16} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      {isComposite ? (
+        <SettingsPanel id="rules" active={activeView}>
+          <CompositeStrategyEditor
+            config={config}
+            onChange={onChange}
+            result={result}
+            strategies={strategies}
+          />
+        </SettingsPanel>
       ) : (
         <BaseStrategyEditor
           config={config}
           onChange={onChange}
           profiles={profiles}
           result={result}
+          view={activeView}
         />
       )}
+      <SettingsPanel id="backtest" active={activeView}>
+        <Section title="区间与基准">
+          <div className="control-grid">
+            <BacktestSettingsControls config={config} onChange={onChange} profiles={profiles} />
+          </div>
+        </Section>
+        <Section title="资金与成交">
+          <ExecutionSettingsControls config={config} onChange={onChange} />
+        </Section>
+      </SettingsPanel>
     </div>
   );
 }

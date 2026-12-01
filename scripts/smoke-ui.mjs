@@ -99,9 +99,16 @@ async function runSmoke() {
       throw new Error(`Expected strategy lab controls, found ${controls}`);
     }
 
+    await page.getByRole("button", { name: "回测设置", exact: true }).click();
+    await page.getByTestId("backtest-start-date").waitFor();
+    if (await page.getByTestId("rotation-mode").isVisible()) {
+      throw new Error("Strategy rules should be hidden while editing backtest settings");
+    }
     await page.locator('[data-testid="minimum-commission-input"]').waitFor();
     await page.locator('[data-testid="participation-rate-input"]').waitFor();
 
+    await page.getByTestId("execution-price-select").selectOption("next_open");
+    await page.getByRole("button", { name: "策略规则", exact: true }).click();
     await page.getByTestId("rotation-mode").selectOption("return");
     if (await page.getByTestId("rotation-window").inputValue() !== "20") {
       throw new Error("Expected default 20-trading-day return window");
@@ -111,7 +118,6 @@ async function runSmoke() {
     await page.getByTestId("rebalance-frequency").selectOption("interval");
     await page.getByTestId("rebalance-interval").fill("5");
     await page.getByTestId("invested-weight").fill("60");
-    await page.getByTestId("execution-price-select").selectOption("next_open");
     await page.reload({ waitUntil: "networkidle" });
     await page.locator(".tab-button").nth(1).click();
     if (await page.getByTestId("buy-count").inputValue() !== "2" ||
@@ -121,6 +127,9 @@ async function runSmoke() {
       throw new Error("Rotation rules were not persisted across reload");
     }
 
+    await page.getByRole("button", { name: "因子与筛选", exact: true }).click();
+    await page.getByTestId("add-filter-button").waitFor();
+    await page.getByRole("button", { name: "ETF 池", exact: true }).click();
     await page.locator('[data-testid="dynamic-universe-mode"]').click();
     await page.locator('[data-testid="universe-min-history"]').waitFor();
     const dynamicUniverseMembers = await page.locator(".dynamic-universe-table tbody tr").count();
@@ -128,7 +137,7 @@ async function runSmoke() {
       throw new Error("Expected at least one dynamically selected ETF");
     }
 
-    await page.getByRole("button", { name: "策略总览" }).click();
+    await page.getByRole("button", { name: "查看回测结果", exact: true }).click();
     await page.getByText("每 5 个交易日轮动", { exact: false }).first().waitFor();
     await page.getByText("成交：下一交易日开盘切仓", { exact: true }).waitFor();
     await page.getByRole("button", { name: "保存快照" }).click();
@@ -159,6 +168,10 @@ async function runSmoke() {
       throw new Error("Mobile overview metrics should use two columns");
     }
     await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
+    await page.getByRole("button", { name: "策略实验室", exact: true }).click();
+    await page.getByRole("button", { name: "回测设置", exact: true }).click();
+    await page.getByRole("button", { name: "查看回测结果", exact: true }).waitFor();
     await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
 
     console.log(
