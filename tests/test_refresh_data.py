@@ -89,6 +89,83 @@ class RefreshSafeguards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "adjusted closes"):
             refresh.parse_yahoo_chart("510300", result, "qfq")
 
+    def test_tencent_parses_only_explicit_qfq_with_real_turnover(self):
+        from io import BytesIO
+
+        row = ["2026-10-27", "3.10", "3.12", "3.15", "3.09", "123456.99", {}, "0.5", "3852.37"]
+        for key in ("qfqday", "day"):
+            body = json.dumps({"code": 0, "data": {"sh510300": {key: [row]}}}).encode()
+            with patch.object(refresh, "urlopen", return_value=BytesIO(body)) as request:
+                if key == "day":
+                    with self.assertRaisesRegex(ValueError, "no explicit qfqday"):
+                        refresh.fetch_tencent_qfq_page("510300", "2026-10-26", "2026-10-27")
+                else:
+                    [result] = refresh.fetch_tencent_qfq_page("510300", "2026-10-26", "2026-10-27")
+                    self.assertEqual((result.open, result.close, result.high, result.low), (3.10, 3.12, 3.15, 3.09))
+                    self.assertEqual((result.volume, result.amount), (12_345_699, 38_523_700))
+                    self.assertIn("sh510300", request.call_args.args[0].full_url)
+
+    def test_sina_identity_is_not_inferred_from_empty_or_nonidentity_factors(self):
+        from io import BytesIO
+
+        identity = {"d": "1900-01-01", "f": "1", "s": "1", "u": "0"}
+        for rows, expected in [([identity], True), ([], False), ([dict(identity, u="0.12")], False)]:
+            body = ("var sh510300qfq=" + json.dumps({"total": len(rows), "data": rows}) + ";/* tail */").encode()
+            with patch.object(refresh, "urlopen", return_value=BytesIO(body)):
+                self.assertIs(refresh.sina_has_identity_factors("510300"), expected)
+
+    def test_tencent_unlabelled_rows_require_identity_and_traded_close_agreement(self):
+        references = [bar(day=f"2026-10-{day:02}") for day in (19, 20, 21, 22, 23)]
+        fresh = references + [bar()]
+        raw = refresh.TencentMissingAdjustment("no qfqday")
+        with patch.object(refresh, "fetch_tencent_qfq_page", side_effect=[raw, fresh]), \
+                patch.object(refresh, "sina_has_identity_factors", return_value=True):
+            self.assertEqual(refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq",
+                                                               reference_bars=references), fresh)
+        with patch.object(refresh, "fetch_tencent_qfq_page", side_effect=[raw, fresh]), \
+                patch.object(refresh, "sina_has_identity_factors", return_value=True):
+            with self.assertRaisesRegex(ValueError, "matching stored qfq"):
+                refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq",
+                                                  reference_bars=references[:4] + [bar(day="2026-10-23", price=99)])
+        with patch.object(refresh, "fetch_tencent_qfq_page", side_effect=[raw]), \
+                patch.object(refresh, "sina_has_identity_factors", return_value=False):
+            with self.assertRaises(refresh.TencentMissingAdjustment):
+                refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq", reference_bars=references)
+
+    def test_tencent_stitches_only_overlapping_identical_adjusted_pages(self):
+        old = bar(day="2026-10-12")
+        overlap = bar(day="2026-10-13")
+        latest = bar()
+        with patch.object(refresh, "TENCENT_PAGE_SIZE", 2), \
+                patch.object(refresh, "fetch_tencent_qfq_page", side_effect=[[overlap, latest], [old, overlap]]) as fetch:
+            rows = refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq")
+            self.assertEqual(rows, [old, overlap, latest])
+            self.assertEqual(fetch.call_args.args[-1], overlap.date)
+        with patch.object(refresh, "TENCENT_PAGE_SIZE", 2), \
+                patch.object(refresh, "fetch_tencent_qfq_page", side_effect=[[overlap, latest], [old, bar(day=overlap.date, price=99)]]):
+            with self.assertRaisesRegex(ValueError, "pages disagree"):
+                refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq")
+
+    def test_tencent_rejects_a_stale_or_wrongly_adjusted_series(self):
+        with patch.object(refresh, "fetch_tencent_qfq_page", return_value=[bar(day="2026-10-13")]) as fetch:
+            with self.assertRaisesRegex(ValueError, "expected trading session"):
+                refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "qfq")
+            with self.assertRaisesRegex(ValueError, "only supports"):
+                refresh.fetch_symbol_from_tencent("510300", "20261012", "20261027", "hfq")
+            fetch.assert_called_once()
+
+    def test_tencent_can_rescue_adjusted_history_after_existing_sources_fail(self):
+        used = {}
+        with patch.object(refresh, "fetch_symbol", side_effect=ConnectionError), \
+                patch.object(refresh, "fetch_symbol_from_eastmoney", side_effect=ConnectionError), \
+                patch.object(refresh, "fetch_symbol_from_yahoo", return_value=[bar(day="2026-10-13")]), \
+                patch.object(refresh, "fetch_symbol_from_sina") as raw, \
+                patch.object(refresh, "fetch_symbol_from_tencent", return_value=[bar(day="2026-10-12"), bar()]):
+            self.assertEqual(refresh.fetch_symbol_with_retry("510300", "20261012", "20261027", "qfq", 0, 0,
+                                                           minimum_start="2026-10-12", providers_used=used)[-1], bar())
+            raw.assert_not_called()
+        self.assertEqual(used["510300"], "tencent-qfq")
+
     def test_atomic_write_failure_does_not_damage_the_existing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "bars.json"
@@ -144,6 +221,19 @@ class RefreshSafeguards(unittest.TestCase):
             self.assertEqual(payload["succeededSymbols"], ["510300"])
             self.assertEqual(payload["universeSnapshots"], cached_payload()["universeSnapshots"])
             self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "success")
+
+    def test_zero_turnover_prefix_does_not_extend_traded_history_required_from_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, report = Path(directory) / "bars.json", Path(directory) / "report.json"
+            previous = cached_payload()
+            previous["bars"][0].update(volume=0, amount=0)
+            output.write_text(json.dumps(previous), encoding="utf-8")
+            with patch.object(refresh, "fetch_symbol_with_retry",
+                              return_value=[bar(day="2026-10-13"), bar()]) as fallback:
+                self.run_main(output, report, ["510300"])
+            self.assertEqual(fallback.call_args.kwargs["minimum_start"], "2026-10-13")
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual([row["date"] for row in payload["bars"]], ["2026-10-13", "2026-10-27"])
 
     def test_partial_success_preserves_failed_history_without_counting_it_as_fresh(self):
         symbols = ["510300", "510500", "512100", "512880", "511880"]

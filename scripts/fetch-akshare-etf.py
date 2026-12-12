@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time as day_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 CHINA_TIMEZONE = timezone(timedelta(hours=8))
 
@@ -696,6 +698,126 @@ def parse_yahoo_chart(symbol: str, result: dict[str, Any], adjust: str) -> list[
     return sorted(bars, key=lambda item: item.date)
 
 
+TENCENT_DAILY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+TENCENT_PAGE_SIZE = 640
+
+
+class TencentMissingAdjustment(ValueError):
+    pass
+
+
+def sina_has_identity_factors(symbol: str) -> bool:
+    market_symbol = exchange_symbol(symbol)
+    request = Request(f"https://finance.sina.com.cn/realstock/company/{market_symbol}/qfq.js")
+    with urlopen(request, timeout=15) as response:
+        body = response.read(512 * 1024).decode("utf-8-sig")
+    marker = f"var {market_symbol}qfq="
+    if not body.startswith(marker):
+        return False
+    factors, _ = json.JSONDecoder().raw_decode(body[len(marker):].lstrip())
+    if not isinstance(factors, dict) or factors.get("total") != 1:
+        return False
+    rows = factors.get("data")
+    return (
+        isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+        and rows[0].get("d") == "1900-01-01"
+        and all(finite_number(rows[0].get(key), float("nan")) == value for key, value in (("f", 1), ("s", 1), ("u", 0)))
+    )
+
+
+def validate_tencent_identity_overlap(
+    bars: list[MarketBar], references: list[MarketBar],
+) -> None:
+    # Cross-check comparable traded closes, not pre-listing zero-turnover marks.
+    by_date = {bar.date: bar for bar in bars}
+    overlap = [bar for bar in references if bar.date in by_date and bar.volume > 0 and by_date[bar.date].volume > 0]
+    overlap = sorted(overlap, key=lambda bar: bar.date)[-20:]
+    if len(overlap) < 5 or any(abs(reference.close - by_date[reference.date].close) > 0.00101 for reference in overlap):
+        raise ValueError("Tencent raw prices lack a matching stored qfq reference")
+
+
+def fetch_tencent_qfq_page(symbol: str, start: str, end: str, allow_identity: bool = False) -> list[MarketBar]:
+    market_symbol = exchange_symbol(symbol)
+    query = urlencode({"param": f"{market_symbol},day,{start},{end},{TENCENT_PAGE_SIZE},qfq"})
+    request = Request(f"{TENCENT_DAILY_URL}?{query}", headers={"Accept": "application/json"})
+    with urlopen(request, timeout=15) as response:
+        payload = json.load(response)
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        raise ValueError(f"{symbol} Tencent returned an unsuccessful response")
+    data = payload.get("data")
+    entry = data.get(market_symbol) if isinstance(data, dict) else None
+    rows = entry.get("qfqday") if isinstance(entry, dict) else None
+    if not isinstance(rows, list) or not rows:
+        # Unlabelled "day" is accepted only after a separate provider confirms identity factors.
+        rows = entry.get("day") if allow_identity and isinstance(entry, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise TencentMissingAdjustment(f"{symbol} Tencent returned no explicit qfqday rows")
+
+    bars: dict[str, MarketBar] = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 9:
+            raise ValueError(f"{symbol} Tencent qfq row missing price or turnover")
+        day = date.fromisoformat(row[0]).isoformat()
+        if day < start or day > end:
+            continue
+        if day in bars:
+            raise ValueError(f"{symbol} Tencent duplicated {day}")
+        prices = tuple(float(value) for value in row[1:5])
+        if not all(math.isfinite(value) and value > 0 for value in prices) or prices[2] < prices[3]:
+            raise ValueError(f"{symbol} Tencent invalid OHLC on {day}")
+        volume_lots, amount_wan = float(row[5]), float(row[8])
+        if not all(math.isfinite(value) and value >= 0 for value in (volume_lots, amount_wan)):
+            raise ValueError(f"{symbol} Tencent invalid turnover on {day}")
+        bars[day] = MarketBar(
+            symbol=symbol, date=day, open=prices[0], close=prices[1], high=prices[2], low=prices[3],
+            volume=round(volume_lots * 100), amount=round(amount_wan * 10_000),
+        )
+    return sorted(bars.values(), key=lambda item: item.date)
+
+
+def fetch_symbol_from_tencent(
+    symbol: str, start: str, end: str, adjust: str, minimum_start: str | None = None,
+    reference_bars: list[MarketBar] | None = None,
+) -> list[MarketBar]:
+    if adjust != "qfq":
+        raise ValueError("Tencent fallback only supports explicit forward-adjusted bars")
+    start_date = date.fromisoformat(f"{start[:4]}-{start[4:6]}-{start[6:8]}")
+    end_date = date.fromisoformat(f"{end[:4]}-{end[4:6]}-{end[6:8]}")
+    if minimum_start:
+        start_date = max(start_date, date.fromisoformat(minimum_start))
+    start_iso, end_iso = start_date.isoformat(), end_date.isoformat()
+    bars: dict[str, MarketBar] = {}
+    cursor = end_iso
+    allow_identity = False
+    for _ in range(12):
+        try:
+            page = (fetch_tencent_qfq_page(symbol, start_iso, cursor, allow_identity=True)
+                    if allow_identity else fetch_tencent_qfq_page(symbol, start_iso, cursor))
+        except TencentMissingAdjustment:
+            if bars or not reference_bars or not sina_has_identity_factors(symbol):
+                raise
+            allow_identity = True
+            page = fetch_tencent_qfq_page(symbol, start_iso, cursor, allow_identity=True)
+        if not page or (not bars and page[-1].date != end_iso):
+            raise ValueError(f"{symbol} Tencent qfq missing expected trading session {end_iso}")
+        if bars:
+            last = page[-1]
+            # Adjacent pages must agree on the overlapping bar before any histories are joined.
+            if last.date != cursor or last != bars[cursor]:
+                raise ValueError(f"{symbol} Tencent qfq pages disagree on overlap at {cursor}")
+        oldest = page[0].date
+        bars.update((bar.date, bar) for bar in page)
+        if oldest == start_iso or len(page) < TENCENT_PAGE_SIZE:
+            result = sorted(bars.values(), key=lambda item: item.date)
+            if allow_identity:
+                validate_tencent_identity_overlap(result, reference_bars or [])
+            return result
+        if oldest >= cursor:
+            raise ValueError(f"{symbol} Tencent qfq pagination did not advance")
+        cursor = oldest
+    raise ValueError(f"{symbol} Tencent qfq pagination limit exceeded")
+
+
 def fetch_symbol_with_retry(
     symbol: str,
     start: str,
@@ -705,6 +827,7 @@ def fetch_symbol_with_retry(
     retry_sleep: float,
     minimum_start: str | None = None,
     providers_used: dict[str, str] | None = None,
+    reference_bars: list[MarketBar] | None = None,
 ) -> list[MarketBar]:
     attempts = max(1, retries + 1)
     last_error: Exception | None = None
@@ -712,9 +835,13 @@ def fetch_symbol_with_retry(
     providers = [
         ("akshare-eastmoney", lambda: fetch_symbol(symbol, start, end, adjust)),
         ("eastmoney", lambda: fetch_symbol_from_eastmoney(symbol, start, end, adjust)),
-        ("sina", lambda: fetch_symbol_from_sina(symbol, start, end, adjust)),
-        ("yahoo", lambda: fetch_symbol_from_yahoo(symbol, start, end, adjust)),
     ]
+    if not adjust:
+        providers.append(("sina", lambda: fetch_symbol_from_sina(symbol, start, end, adjust)))
+    providers.append(("yahoo", lambda: fetch_symbol_from_yahoo(symbol, start, end, adjust)))
+    if adjust == "qfq":
+        providers.append(("tencent-qfq", lambda: fetch_symbol_from_tencent(
+            symbol, start, end, adjust, minimum_start, reference_bars)))
     for attempt in range(1, attempts + 1):
         for provider, fetcher in providers:
             try:
@@ -881,8 +1008,11 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
         )
         try:
             previous_history = existing_bars_by_symbol.get(symbol) or []
+            # Some providers backfill pre-listing NAV marks with zero volume and turnover.
+            # Require coverage through the first archived trade, not those indicative marks.
+            prior_dates = [bar.date for bar in previous_history if bar.volume > 0 or bar.amount > 0]
             minimum_start = max(
-                min(bar.date for bar in previous_history),
+                min(prior_dates) if prior_dates else min(bar.date for bar in previous_history),
                 f"{args.start[:4]}-{args.start[4:6]}-{args.start[6:8]}",
             ) if full_refresh and previous_history else None
             symbol_bars = fetch_symbol_with_retry(
@@ -894,6 +1024,7 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
                 args.retry_sleep,
                 minimum_start=minimum_start,
                 providers_used=providers_used,
+                reference_bars=previous_history if existing_payload.get("priceAdjustment") == args.adjust else None,
             )
             symbol_bars = validate_fetched_bars(symbol_bars, symbol, fetch_start, fetch_end)
             if full_refresh:

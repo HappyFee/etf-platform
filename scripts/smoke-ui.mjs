@@ -132,6 +132,9 @@ async function runSmoke() {
     await page.getByRole("button", { name: "ETF 池", exact: true }).click();
     await page.locator('[data-testid="dynamic-universe-mode"]').click();
     await page.locator('[data-testid="universe-min-history"]').waitFor();
+    // The settings render before React's deferred backtest is done with the refreshed dataset.
+    await page.locator('.workspace[aria-busy="false"]').waitFor();
+    await page.locator(".dynamic-universe-table tbody tr").first().waitFor();
     const dynamicUniverseMembers = await page.locator(".dynamic-universe-table tbody tr").count();
     if (dynamicUniverseMembers < 1) {
       throw new Error("Expected at least one dynamically selected ETF");

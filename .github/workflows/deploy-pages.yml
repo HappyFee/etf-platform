@@ -50,6 +50,7 @@ jobs:
         run: npm run smoke
         env:
           SMOKE_PATH: /etf-platform/
+          VITE_BASE_PATH: /etf-platform/
 
       - uses: actions/configure-pages@v5
 
