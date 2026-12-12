@@ -2,6 +2,13 @@ name: Refresh ETF data
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - .github/workflows/refresh-data.yml
+      - scripts/fetch-akshare-etf.py
+      - scripts/requirements-data.txt
   schedule:
     - cron: "37 10,12 * * 1-5"
 
