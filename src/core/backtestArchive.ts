@@ -58,7 +58,8 @@ export function createBacktestSnapshot({
   result,
   dataSource,
   dataLatestDate,
-  dataGeneratedAt
+  dataGeneratedAt,
+  includeFillLedger = false
 }: {
   id: string;
   createdAt: string;
@@ -67,6 +68,7 @@ export function createBacktestSnapshot({
   dataSource: string;
   dataLatestDate: string;
   dataGeneratedAt?: string;
+  includeFillLedger?: boolean;
 }): BacktestSnapshot {
   return {
     version: 1,
@@ -78,10 +80,10 @@ export function createBacktestSnapshot({
     dataLatestDate,
     dataGeneratedAt,
     engineVersion: "cash-ledger-v2",
-    fillLedger: result.rebalances.filter(event => event.orders?.length).map(event => ({
+    fillLedger: includeFillLedger ? result.rebalances.filter(event => event.orders?.length).map(event => ({
       signalDate: event.signalDate, tradeDate: event.tradeDate, cashAfter: event.cashAfter,
       orders: event.orders!.map(order => ({ ...order }))
-    })),
+    })) : undefined,
     config: cloneStrategy(config),
     metrics: { ...result.metrics },
     equityCurve: result.equityCurve.map((point) => ({ ...point })),

@@ -298,7 +298,7 @@ export function Dashboard({
       {config.kind === "base" && result.rebalances.some(event => event.orders?.length) && (
         <Section title="模拟成交核对" action={<span className="section-note">参考价为前复权日线，不是委托价格</span>}>
           <details>
-            <summary>查看近期委托估算与未成交原因（全量可导出 JSON）</summary>
+            <summary>查看近期委托估算与未成交原因（将当前回测导出为 JSON 可查全量）</summary>
             <div className="table-wrap"><table>
               <thead><tr><th>日期</th><th>标的</th><th>方向</th><th>计划金额</th><th>估算成交</th><th>佣金 / 滑点</th><th>状态</th></tr></thead>
               <tbody>{result.rebalances.slice(-10).flatMap(event => (event.orders ?? []).map(order =>

@@ -57,6 +57,18 @@ describe("backtest archive", () => {
     expect(snapshotFileStem(item)).not.toMatch(/[\\/:*?"<>|]/);
   });
 
+  test("exports full simulated order details on demand without storing them in each snapshot", () => {
+    const input = {
+      id: "ledger-test", createdAt: "2026-12-15T12:00:00Z", config: defaultStrategy,
+      result: runBacktest({ bars: marketBars, profiles: etfProfiles, config: defaultStrategy }),
+      dataSource: "test", dataLatestDate: marketBars.at(-1)!.date
+    };
+    expect(createBacktestSnapshot(input).fillLedger).toBeUndefined();
+    const exportValue = createBacktestSnapshot({ ...input, includeFillLedger: true });
+    expect(exportValue.fillLedger?.some(event => event.orders.length > 0)).toBe(true);
+    expect(serializeSnapshotJson(exportValue)).toContain("filledNotional");
+  });
+
   test("rejects incomplete stored snapshots before rendering them", () => {
     expect(
       isBacktestSnapshot({

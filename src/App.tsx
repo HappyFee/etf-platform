@@ -833,13 +833,14 @@ export function App() {
     setActiveStrategyId(remaining[0].id);
   }
 
-  function currentBacktestSnapshot(): BacktestSnapshot {
+  function currentBacktestSnapshot(includeFillLedger = false): BacktestSnapshot {
     return createBacktestSnapshot({
       id: uniqueId("snapshot"),
       createdAt: new Date().toISOString(),
       config: deferredConfig,
       result,
       dataGeneratedAt: dataset.generatedAt,
+      includeFillLedger,
       dataSource: dataset.source,
       dataLatestDate
     });
@@ -851,7 +852,7 @@ export function App() {
   }
 
   function exportCurrentBacktest(format: BacktestExportFormat) {
-    downloadSnapshotFile(currentBacktestSnapshot(), format);
+    downloadSnapshotFile(currentBacktestSnapshot(format === "json"), format);
   }
 
   function exportSavedBacktest(
