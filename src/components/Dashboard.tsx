@@ -9,6 +9,7 @@ import type {
 } from "../core/types";
 import { formatAmount, formatNumber, formatPercent, MetricTile, Section } from "./ui";
 import { SignalPanel } from "./SignalPanel";
+import type { SignalReadiness } from "../core/signalReadiness";
 
 function strategySummary(config: StrategyConfig, rebalanceCount: number): string {
   if (config.kind === "composite") {
@@ -51,6 +52,8 @@ function validationStatusLabel(status: ValidationReport["status"]): string {
 
 export function Dashboard({
   result,
+  signalResult,
+  readiness,
   config,
   dataQuality,
   robustness,
@@ -59,6 +62,8 @@ export function Dashboard({
   children
 }: {
   result: BacktestResult;
+  signalResult: BacktestResult;
+  readiness: SignalReadiness;
   config: StrategyConfig;
   dataQuality: DataQualityReport;
   robustness: RobustnessReport;
@@ -74,13 +79,11 @@ export function Dashboard({
   const constrainedRebalances = result.rebalances.filter(
     (event) => (event.constraintCount ?? 0) > 0
   ).length;
-  const averageFillRate =
-    result.rebalances.length === 0
-      ? 1
-      : result.rebalances.reduce(
-          (total, event) => total + (event.fillRate ?? 1),
-          0
-        ) / result.rebalances.length;
+  const quotedFills = result.rebalances.filter(event => event.fillRate !== undefined &&
+    event.orders?.some(order => order.requestedNotional > 0));
+  const averageFillRate = quotedFills.length
+    ? quotedFills.reduce((total, event) => total + event.fillRate!, 0) / quotedFills.length
+    : undefined;
   const totalCommission = result.rebalances.reduce(
     (total, event) => total + (event.commissionAmount ?? 0),
     0
@@ -133,7 +136,7 @@ export function Dashboard({
           <div className="assumption-list">
             <span>口径：信号与成交分离</span>
             <span>信号：调仓日收盘后生成</span>
-            <span>成交：下一交易日{config.execution?.price === "next_open" ? "开盘" : "收盘"}切仓</span>
+            <span>{config.kind === "composite" ? "执行时点：各子策略独立模拟" : `模拟参考：下一交易日${config.execution?.price === "next_open" ? "开盘" : "收盘"}切仓`}</span>
             <span>
               成本：手续费 {config.transactionCostBps} bps + 滑点{" "}
               {config.execution?.slippageBps ?? 3} bps
@@ -144,9 +147,9 @@ export function Dashboard({
             </span>
             <span>
               约束：成交占比 {formatPercent(config.execution?.maxParticipationRate ?? 0.1)} ·
-              涨跌停 {formatPercent(config.execution?.priceLimitThreshold ?? 0.1)}
+              涨跌停近似阈值 {formatPercent(config.execution?.priceLimitThreshold ?? 0.1)}
             </span>
-            <span>缺失行情：该持仓按现金收益处理</span>
+            <span>缺失行情：最后有效价冻结估值，恢复时补计涨跌</span>
           </div>
         </Section>
 
@@ -170,19 +173,19 @@ export function Dashboard({
           </div>
         </Section>
 
-        <Section title="成交质量" action={<span className="section-note">实际成交回放</span>}>
+        <Section title="成交质量" action={<span className="section-note">仅日线估算，不是券商成交</span>}>
           <div className="compact-metrics">
             <span>
               <small>累计佣金</small>
-              <strong>{formatAmount(totalCommission)}元</strong>
+              <strong>{config.kind === "base" ? `${formatAmount(totalCommission)}元` : "子策略单独统计"}</strong>
             </span>
             <span>
               <small>平均成交率</small>
-              <strong>{formatPercent(averageFillRate)}</strong>
+              <strong>{averageFillRate === undefined ? "不适用" : formatPercent(averageFillRate)}</strong>
             </span>
             <span>
               <small>受限调仓</small>
-              <strong>{constrainedRebalances}</strong>
+              <strong>{config.kind === "base" ? constrainedRebalances : "不适用"}</strong>
             </span>
           </div>
         </Section>
@@ -292,7 +295,24 @@ export function Dashboard({
         </div>
       </Section>
 
-      <SignalPanel result={result} compact />
+      {config.kind === "base" && result.rebalances.some(event => event.orders?.length) && (
+        <Section title="模拟成交核对" action={<span className="section-note">参考价为前复权日线，不是委托价格</span>}>
+          <details>
+            <summary>查看近期委托估算与未成交原因（全量可导出 JSON）</summary>
+            <div className="table-wrap"><table>
+              <thead><tr><th>日期</th><th>标的</th><th>方向</th><th>计划金额</th><th>估算成交</th><th>佣金 / 滑点</th><th>状态</th></tr></thead>
+              <tbody>{result.rebalances.slice(-10).flatMap(event => (event.orders ?? []).map(order =>
+                <tr key={`${event.date}-${order.symbol}-${order.side}`}>
+                  <td>{event.date}</td><td>{order.symbol}</td><td>{order.side === "buy" ? "买" : "卖"}</td>
+                  <td>{formatAmount(order.requestedNotional)}</td><td>{formatAmount(order.filledNotional)}</td>
+                  <td>{order.commission.toFixed(2)} / {order.slippage.toFixed(2)}</td>
+                  <td>{order.reason ?? "估算完成"}</td>
+                </tr>))}</tbody>
+            </table></div>
+          </details>
+        </Section>
+      )}
+      <SignalPanel result={signalResult} readiness={readiness} compact />
     </div>
   );
 }

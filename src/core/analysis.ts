@@ -140,6 +140,10 @@ function withExecutionStress(config: StrategyConfig): StrategyConfig {
 
 function withFirstWindow(config: BaseStrategyConfig, multiplier: number): BaseStrategyConfig {
   const next = cloneStrategy(config);
+  if (next.rotationRules?.enabled) {
+    next.rotationRules.window = Math.max(5, Math.round(next.rotationRules.window * multiplier));
+    return next;
+  }
   const firstWindowFactor = next.factors.find(
     (factor) => typeof factor.params?.window === "number"
   );
@@ -216,6 +220,7 @@ function validationSegment(result: BacktestResult): ValidationSegment | undefine
   return {
     startDate,
     endDate,
+    filledRebalances: result.rebalances.filter(event => (event.tradedWeight ?? 0) > 0).length,
     totalReturn: result.metrics.totalReturn,
     annualizedReturn: result.metrics.annualizedReturn,
     maxDrawdown: result.metrics.maxDrawdown,
@@ -416,16 +421,20 @@ export function buildValidationReport({
     };
   }
 
+  if ((inSample.filledRebalances ?? 0) < 5 || (outOfSample.filledRebalances ?? 0) < 5) {
+    return { splitDate, inSample, outOfSample, status: "unavailable",
+      summary: "样本内或样本外不足 5 次有成交的模拟调仓，证据不足；切段不等于冻结参数后的独立验证。", checks };
+  }
   const weakSignals = [
-    outOfSample.annualizedReturn < 0,
-    outOfSample.sharpe < 0,
+    outOfSample.annualizedReturn <= 0,
+    outOfSample.sharpe <= 0,
     outOfSample.maxDrawdown > Math.max(0.1, inSample.maxDrawdown * 1.5),
-    inSample.annualizedReturn * outOfSample.annualizedReturn < 0
+    inSample.annualizedReturn * outOfSample.annualizedReturn <= 0
   ].filter(Boolean).length;
   const status = weakSignals === 0 ? "stable" : weakSignals === 1 ? "mixed" : "weak";
   const summary =
     status === "stable"
-      ? "样本外收益和风险调整表现保持为正，当前参数稳定性较好。"
+      ? "切分后的收益和风险指标保持为正；仍需预先冻结参数并独立验证。"
       : status === "mixed"
         ? "样本内外有一项关键指标不一致或转弱，建议缩小仓位或继续观察。"
         : "样本外收益或风险明显恶化，不建议仅凭全区间结果使用。";

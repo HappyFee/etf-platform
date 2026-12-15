@@ -26,7 +26,7 @@ describe("market data source", () => {
             { date: "2026-05-28", symbols: ["510300", "159915"] }
           ],
           profiles: etfProfiles.slice(0, 1),
-          bars: marketBars.slice(0, 3)
+          bars: marketBars.filter(bar => bar.symbol === "510300").slice(0, 3).map((bar,i) => i === 2 ? {...bar,date:"2026-05-29"} : bar)
         })
       } as Response;
     }, "/etf-platform/data/a-share-etf-bars.generated.json");
@@ -34,16 +34,16 @@ describe("market data source", () => {
     expect(dataset?.source).toBe("unit-test");
     expect(dataset?.latestDate).toBe("2026-05-29");
     expect(dataset?.nextTradingDate).toBe("2026-06-01");
-    expect(dataset?.succeededSymbols).toEqual(["510300", "511880"]);
+    expect(dataset?.succeededSymbols).toEqual(["510300"]);
     expect(dataset?.failedSymbols).toEqual({ "159915": "provider timeout" });
     expect(dataset?.universeSnapshots).toEqual([
       { date: "2026-05-28", symbols: ["510300", "159915"] }
     ]);
-    expect(dataset?.profiles).toHaveLength(2);
-    expect(dataset?.bars).toHaveLength(6);
+    expect(dataset?.profiles).toHaveLength(1);
+    expect(dataset?.bars).toHaveLength(3);
   });
 
-  test("supplements the default cash replacement ETF when generated data omits it", async () => {
+  test("does not invent cash replacement bars when real data omits them", async () => {
     const sourceBars = marketBars.filter((bar) => bar.symbol === "510300").slice(0, 2);
 
     const dataset = await loadGeneratedDataset(async () => {
@@ -58,9 +58,9 @@ describe("market data source", () => {
       } as Response;
     });
 
-    expect(dataset?.profiles.some((profile) => profile.symbol === "511880")).toBe(true);
-    expect(dataset?.bars.filter((bar) => bar.symbol === "511880")).toHaveLength(2);
-    expect(dataset?.bars.find((bar) => bar.symbol === "511880")?.close).toBeGreaterThan(0);
+    expect(dataset?.profiles.some((profile) => profile.symbol === "511880")).toBe(false);
+    expect(dataset?.bars.filter((bar) => bar.symbol === "511880")).toHaveLength(0);
+    expect(dataset?.bars.find((bar) => bar.symbol === "511880")).toBeUndefined();
   });
 
   test("returns null when the generated JSON file is missing", async () => {

@@ -57,7 +57,8 @@ export function createBacktestSnapshot({
   config,
   result,
   dataSource,
-  dataLatestDate
+  dataLatestDate,
+  dataGeneratedAt
 }: {
   id: string;
   createdAt: string;
@@ -65,6 +66,7 @@ export function createBacktestSnapshot({
   result: BacktestResult;
   dataSource: string;
   dataLatestDate: string;
+  dataGeneratedAt?: string;
 }): BacktestSnapshot {
   return {
     version: 1,
@@ -74,6 +76,12 @@ export function createBacktestSnapshot({
     createdAt,
     dataSource,
     dataLatestDate,
+    dataGeneratedAt,
+    engineVersion: "cash-ledger-v2",
+    fillLedger: result.rebalances.filter(event => event.orders?.length).map(event => ({
+      signalDate: event.signalDate, tradeDate: event.tradeDate, cashAfter: event.cashAfter,
+      orders: event.orders!.map(order => ({ ...order }))
+    })),
     config: cloneStrategy(config),
     metrics: { ...result.metrics },
     equityCurve: result.equityCurve.map((point) => ({ ...point })),

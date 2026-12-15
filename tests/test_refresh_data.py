@@ -60,6 +60,22 @@ class RefreshSafeguards(unittest.TestCase):
         self.assertEqual(used["510300"], "eastmoney")
         fallback.assert_called_once()
 
+    def test_latest_zero_turnover_placeholders_try_fallback(self):
+        for volume, amount in ((0, 0), (100, 0), (0, 10000)):
+            with self.subTest(volume=volume, amount=amount):
+                placeholder = refresh.MarketBar("510300", "2026-10-27", 100, 100, 100, 100, volume, amount)
+                used = {}
+                with patch.object(refresh, "fetch_symbol", return_value=[placeholder]), patch.object(
+                    refresh, "fetch_symbol_from_eastmoney", return_value=[bar()]
+                ):
+                    bars = refresh.fetch_symbol_with_retry("510300", "20261012", "20261027", "qfq", 0, 0, providers_used=used)
+                self.assertEqual(bars[-1], bar())
+                self.assertEqual(used, {"510300": "eastmoney"})
+
+    def test_prelisting_nav_marks_are_not_counted_as_traded_history(self):
+        placeholder = refresh.MarketBar("510300", "2026-10-12", 100, 100, 100, 100, 0, 0)
+        self.assertEqual(refresh.validate_fetched_bars([placeholder, bar()], "510300", "20261012", "20261027"), [bar()])
+
     def test_incomplete_full_history_tries_a_different_provider(self):
         with patch.object(refresh, "fetch_symbol", return_value=[bar()]), \
                 patch.object(refresh, "fetch_symbol_from_eastmoney", return_value=[bar(day="2026-10-12"), bar()]):

@@ -142,3 +142,23 @@ export function nextRebalanceHint(config: RebalanceConfig): string {
   const day = boundedInteger(config.monthlyDay, 1, 1, 31);
   return `每月${day}日调仓，遇非交易日顺延到当月下一交易日；若无下一交易日则用当月最后交易日`;
 }
+
+// For the live boundary use the published exchange next session, not the last downloaded bar.
+export function isLatestScheduled(
+  dates: string[], config: RebalanceConfig, startIndex: number, nextTradingDate?: string
+): boolean {
+  const date = dates.at(-1);
+  if (!date) return false;
+  if (config.frequency === "daily" || config.frequency === "interval") {
+    return shouldRebalance(dates, dates.length - 1, config, true, startIndex);
+  }
+  if (!nextTradingDate || nextTradingDate <= date) return false;
+  const key = config.frequency === "weekly" ? weekKey : monthKey;
+  const day = config.frequency === "weekly" ? dayOfWeek : dayOfMonth;
+  const target = config.frequency === "weekly"
+    ? boundedInteger(config.weeklyDay, 1, 1, 5)
+    : boundedInteger(config.monthlyDay, 1, 1, 31);
+  const previousInPeriod = dates.slice(0, -1).filter(candidate => key(candidate) === key(date));
+  return !previousInPeriod.some(candidate => day(candidate) >= target) &&
+    (day(date) >= target || key(nextTradingDate) !== key(date));
+}

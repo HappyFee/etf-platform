@@ -19,6 +19,7 @@ import {
 import { Dashboard } from "./components/Dashboard";
 import { FactorLibrary } from "./components/FactorLibrary";
 import { SignalPanel } from "./components/SignalPanel";
+import { signalReadiness } from "./core/signalReadiness";
 import { StrategyLab } from "./components/StrategyLab";
 import { StrategySwitcher } from "./components/StrategySwitcher";
 import {
@@ -175,7 +176,7 @@ export function DataSourceNotice({
           : `行情截至 ${latestDate}，已超过 7 天未更新。当前回测和信号使用的是历史行情。`
           : partialFailure
             ? `最新行情截至 ${latestDate}，但有 ${failedSymbolCount} 只 ETF 未更新，仍保留旧历史。请核对相关标的日期。`
-            : "真实行情数据加载失败，当前使用演示数据。"}
+            : "真实行情数据加载失败，模拟信号已暂停。"}
       </span>
       {loadStatus === "failed" && <a href={generatedUrl} target="_blank" rel="noreferrer">查看行情文件</a>}
     </div>
@@ -309,6 +310,13 @@ export function App() {
   const [activeStrategyId, setActiveStrategyId] = useState(initial.activeStrategyId);
   const [snapshots, setSnapshots] = useState<BacktestSnapshot[]>(initial.snapshots);
   const [dataset, setDataset] = useState(sampleDataset);
+  const [signalClock, setSignalClock] = useState(() => Date.now());
+  useEffect(() => {
+    const sync = () => setSignalClock(Date.now());
+    const timer = window.setInterval(sync, 15_000);
+    window.addEventListener("focus", sync);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", sync); };
+  }, []);
   const [dataLoadStatus, setDataLoadStatus] = useState<DataLoadStatus>("loading");
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [supabaseEmail, setSupabaseEmail] = useState("");
@@ -349,21 +357,31 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
 
-    loadGeneratedDataset(fetch, generatedUrl).then((generatedDataset) => {
-      if (cancelled) {
-        return;
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const value = await loadGeneratedDataset(fetch, generatedUrl);
+        if (cancelled) return;
+        if (value) {
+          setDataset(current => current.source === value.source && current.generatedAt &&
+            current.generatedAt === value.generatedAt ? current : value);
+          setDataLoadStatus("loaded");
+        } else {
+          setDataLoadStatus("failed");
+        }
+      } finally {
+        pending = false;
       }
-
-      if (generatedDataset) {
-        setDataset(generatedDataset);
-        setDataLoadStatus("loaded");
-      } else {
-        setDataLoadStatus("failed");
-      }
-    });
-
+    };
+    void refresh();
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 120_000);
+    window.addEventListener("focus", refresh);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
     };
   }, [generatedUrl]);
 
@@ -553,13 +571,29 @@ export function App() {
         profiles: dataset.profiles,
         config: deferredConfig,
         strategyBook: deferredStrategies,
-        universeSnapshots: dataset.universeSnapshots
+        universeSnapshots: dataset.universeSnapshots,
+        nextTradingDate: dataset.nextTradingDate
       }),
     [deferredConfig, dataset, deferredStrategies]
   );
   const calculationPending = config !== deferredConfig || strategies !== deferredStrategies;
   const resultsPending = calculationPending || dataLoadStatus === "loading";
   const dataLatestDate = dataset.latestDate ?? result.latestSignal.date;
+  const signalResult = useMemo(() => {
+    if (!deferredConfig.backtestEndDate && (deferredConfig.kind === "composite" ||
+        deferredConfig.rebalance.frequency === "interval" || !deferredConfig.backtestStartDate)) return result;
+    return runBacktest({
+      bars: dataset.bars, profiles: dataset.profiles,
+      config: { ...deferredConfig, backtestEndDate: undefined,
+        backtestStartDate: deferredConfig.kind === "base" && deferredConfig.rebalance.frequency === "interval"
+          ? deferredConfig.backtestStartDate : undefined },
+      strategyBook: deferredStrategies, universeSnapshots: dataset.universeSnapshots,
+      nextTradingDate: dataset.nextTradingDate
+    });
+  }, [dataset, deferredConfig, deferredStrategies, result]);
+  const readiness = useMemo(() => signalReadiness(dataset, deferredConfig, signalResult.latestSignal,
+    dataLoadStatus === "loaded" && !calculationPending, signalClock),
+    [dataset, deferredConfig, signalResult, dataLoadStatus, calculationPending, signalClock]);
   const dataQuality = useMemo(
     () => buildDataQualityReport(dataset.bars, dataset.profiles),
     [dataset]
@@ -588,7 +622,7 @@ export function App() {
   );
   const isDemoDataset = dataset.source.startsWith("demo");
   const symbolCoverage =
-    dataset.requestedSymbols?.length && dataset.succeededSymbols?.length
+    dataset.requestedSymbols?.length && dataset.succeededSymbols !== undefined
       ? `${dataset.requestedSymbols.filter((symbol) =>
           dataset.succeededSymbols?.includes(symbol)
         ).length}/${dataset.requestedSymbols.length}`
@@ -803,8 +837,9 @@ export function App() {
     return createBacktestSnapshot({
       id: uniqueId("snapshot"),
       createdAt: new Date().toISOString(),
-      config,
+      config: deferredConfig,
       result,
+      dataGeneratedAt: dataset.generatedAt,
       dataSource: dataset.source,
       dataLatestDate
     });
@@ -871,6 +906,9 @@ export function App() {
         </div>
       </header>
 
+      {dataLoadStatus === "loaded" && dataset.discoveryMode === "cached" && (
+        <div className="data-source-notice" role="status">动态母池沿用缓存；已有标的行情覆盖与候选发现是两回事。</div>
+      )}
       <DataSourceNotice generatedUrl={generatedUrl} loadStatus={dataLoadStatus} latestDate={dataLatestDate}
         nextTradingDate={dataset.nextTradingDate} failedSymbolCount={Object.keys(dataset.failedSymbols ?? {}).length} />
       {accountNotice && (
@@ -922,6 +960,8 @@ export function App() {
               />
             }
             result={result}
+            signalResult={signalResult}
+            readiness={readiness}
             config={deferredConfig}
             dataQuality={dataQuality}
             robustness={robustness}
@@ -941,7 +981,7 @@ export function App() {
           />
         )}
         {activeTab === "factors" && <FactorLibrary config={config} />}
-        {activeTab === "signals" && <SignalPanel result={result} />}
+        {activeTab === "signals" && <SignalPanel result={signalResult} readiness={readiness} />}
         </div>
       </div>
     </main>

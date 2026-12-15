@@ -171,7 +171,7 @@ describe("App", () => {
         }
       }
     });
-    const html = renderToString(<SignalPanel result={result} />);
+    const html = renderToString(<SignalPanel result={result} readiness={{ status: "paper", label: "待执行模拟计划", reason: "", missing: [] }} />);
 
     expect(html).toContain("现金");
     expect(html).toContain("25%");

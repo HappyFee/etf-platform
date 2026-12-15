@@ -1,18 +1,20 @@
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
+import type { SignalReadiness } from "../core/signalReadiness";
 import type { BacktestResult } from "../core/types";
+import { SharePlan } from "./SharePlan";
 import { EmptyState, formatPercent, Section, withCashHolding } from "./ui";
 
 export function SignalPanel({
   result,
+  readiness,
   compact = false
 }: {
   result: BacktestResult;
+  readiness: SignalReadiness;
   compact?: boolean;
 }) {
   const topRankings = result.latestSignal.rankings.slice(0, compact ? 6 : 12);
-  const displayHoldings = result.latestSignal.date
-    ? withCashHolding(result.latestSignal.holdings)
-    : [];
+  const displayHoldings = readiness.status === "paper" ? withCashHolding(result.latestSignal.holdings) : [];
 
   return (
     <Section
@@ -21,9 +23,13 @@ export function SignalPanel({
     >
       <div className="signal-layout">
         <div className="holdings-panel">
-          <h3>最新目标持仓</h3>
+          <h3>{readiness.label}</h3>
+          <p data-testid="signal-readiness" data-status={readiness.status}>{readiness.reason}</p>
+          {readiness.window && <small>{readiness.window}</small>}
+          {readiness.availableSince && <small> · 行情生成 {new Date(readiness.availableSince).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}（北京时间）</small>}
+          {readiness.missing.length > 0 && <p>缺少有效行情：{readiness.missing.join("、")}</p>}
           {displayHoldings.length === 0 ? (
-            <EmptyState>当前策略为空仓。</EmptyState>
+            <EmptyState>当前没有可展示的模拟调仓目标。这不代表实盘空仓。</EmptyState>
           ) : (
             <div className="holding-list">
               {displayHoldings.map((holding) => (
@@ -39,12 +45,22 @@ export function SignalPanel({
           )}
           <div className="next-rebalance">
             <CheckCircle2 size={16} />
-            {result.latestSignal.nextRebalanceHint}
+            {readiness.status === "paper" ? "仅供模拟，不是实盘委托" : "不生成交易指令"}
           </div>
+          {!compact && readiness.status === "paper" && (
+            <SharePlan key={`${result.latestSignal.date}-${readiness.availableSince}-${JSON.stringify(result.latestSignal.holdings)}`}
+              holdings={result.latestSignal.holdings} />
+          )}
+          {!compact && result.latestSignal.simulatedHoldings && (
+            <details><summary>查看回测模拟持仓（非券商账户）</summary>
+              <ul>{withCashHolding(result.latestSignal.simulatedHoldings).map(h =>
+                <li key={h.symbol}>{h.name} {formatPercent(h.weight, 1)}</li>)}</ul>
+            </details>
+          )}
         </div>
 
         <div className="ranking-panel">
-          <h3>候选排名</h3>
+          <h3>观察排名（非交易指令）</h3>
           <div className="table-wrap">
             <table>
               <thead>

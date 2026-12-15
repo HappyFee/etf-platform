@@ -19,6 +19,9 @@ function closePreview(server) {
 }
 
 async function launchBrowser() {
+  if (process.env.SMOKE_BROWSER_EXECUTABLE) {
+    return chromium.launch({ executablePath: process.env.SMOKE_BROWSER_EXECUTABLE });
+  }
   try {
     return await chromium.launch();
   } catch (error) {
@@ -142,7 +145,12 @@ async function runSmoke() {
 
     await page.getByRole("button", { name: "查看回测结果", exact: true }).click();
     await page.getByText("每 5 个交易日轮动", { exact: false }).first().waitFor();
-    await page.getByText("成交：下一交易日开盘切仓", { exact: true }).waitFor();
+    await page.getByText("模拟参考：下一交易日开盘切仓", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "信号跟踪", exact: true }).click();
+    await page.getByTestId("signal-readiness").waitFor();
+    await page.getByText("观察排名（非交易指令）", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "策略总览", exact: true }).click();
+
     await page.getByRole("button", { name: "保存快照" }).click();
     const snapshotCount = await page.locator(".archive-table tbody tr").count();
     if (snapshotCount < 1) {

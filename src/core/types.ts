@@ -262,7 +262,20 @@ export interface EquityPoint {
   excessReturn?: number;
 }
 
+export interface SimulatedOrder {
+  symbol: string;
+  side: "buy" | "sell";
+  requestedNotional: number;
+  filledNotional: number;
+  referencePrice?: number;
+  commission: number;
+  slippage: number;
+  reason?: string;
+}
+
 export interface RebalanceEvent {
+  orders?: SimulatedOrder[];
+  cashAfter?: number;
   date: string;
   signalDate?: string;
   tradeDate?: string;
@@ -336,6 +349,7 @@ export interface RobustnessReport {
 }
 
 export interface ValidationSegment {
+  filledRebalances?: number;
   startDate: string;
   endDate: string;
   totalReturn: number;
@@ -365,6 +379,8 @@ export interface LatestSignal {
   rankings: EvaluationRow[];
   nextRebalanceHint: string;
   universe?: UniverseSelectionRecord;
+  scheduled?: boolean;
+  simulatedHoldings?: Holding[];
 }
 
 export interface BacktestResult {
@@ -389,6 +405,14 @@ export interface BacktestSnapshot {
   metrics: BacktestMetrics;
   equityCurve: EquityPoint[];
   benchmarkName?: string;
+  engineVersion?: string;
+  dataGeneratedAt?: string;
+  fillLedger?: Array<{
+    signalDate?: string;
+    tradeDate?: string;
+    cashAfter?: number;
+    orders: SimulatedOrder[];
+  }>;
   universeHistory?: UniverseSelectionRecord[];
   warnings: string[];
 }

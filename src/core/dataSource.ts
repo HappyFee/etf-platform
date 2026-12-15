@@ -1,5 +1,5 @@
 import { etfProfiles, marketBars } from "./sampleData";
-import { defaultCashReplacementSymbol } from "./defaultStrategy";
+import { isTradedBar } from "./marketQuality";
 import type {
   EtfProfile,
   MarketBar,
@@ -11,6 +11,9 @@ export interface MarketDataset {
   generatedAt: string;
   latestDate?: string;
   nextTradingDate?: string;
+  expectedLatestDate?: string;
+  discoveryMode?: string;
+  providers?: Record<string, string>;
   requestedSymbols?: string[];
   succeededSymbols?: string[];
   failedSymbols?: Record<string, string>;
@@ -24,6 +27,9 @@ interface GeneratedPayload {
   generatedAt?: unknown;
   latestDate?: unknown;
   nextTradingDate?: unknown;
+  expectedLatestDate?: unknown;
+  discoveryMode?: unknown;
+  providers?: unknown;
   requestedSymbols?: unknown;
   succeededSymbols?: unknown;
   failedSymbols?: unknown;
@@ -123,86 +129,6 @@ function membershipSnapshots(value: unknown): UniverseMembershipSnapshot[] | und
     : undefined;
 }
 
-function uniqueSortedDates(bars: MarketBar[]): string[] {
-  return [...new Set(bars.map((bar) => bar.date))].sort();
-}
-
-function replacementProfile(): EtfProfile {
-  return (
-    etfProfiles.find((profile) => profile.symbol === defaultCashReplacementSymbol) ?? {
-      symbol: defaultCashReplacementSymbol,
-      name: "银华日利ETF",
-      exchange: "SH",
-      category: "货币",
-      trackingIndex: "货币市场",
-      expenseRatio: 0.003
-    }
-  );
-}
-
-function replacementBarsForDates(dates: string[]): MarketBar[] {
-  const fallbackBars = new Map(
-    marketBars
-      .filter((bar) => bar.symbol === defaultCashReplacementSymbol)
-      .map((bar) => [bar.date, bar])
-  );
-  let close = fallbackBars.values().next().value?.close ?? 100;
-
-  return dates.map((date) => {
-    const fallback = fallbackBars.get(date);
-    if (fallback) {
-      close = fallback.close;
-      return fallback;
-    }
-
-    const open = close;
-    close = Number((close * (1 + 0.00006)).toFixed(4));
-    const amount = 1_400_000_000;
-    return {
-      symbol: defaultCashReplacementSymbol,
-      date,
-      open: Number(open.toFixed(4)),
-      high: Math.max(open, close),
-      low: Math.min(open, close),
-      close,
-      volume: Math.round(amount / close / 100),
-      amount
-    };
-  });
-}
-
-function supplementCashReplacement(
-  profiles: EtfProfile[],
-  bars: MarketBar[],
-  succeededSymbols?: string[]
-): {
-  profiles: EtfProfile[];
-  bars: MarketBar[];
-  succeededSymbols?: string[];
-} {
-  const hasProfile = profiles.some((profile) => profile.symbol === defaultCashReplacementSymbol);
-  const hasBars = bars.some((bar) => bar.symbol === defaultCashReplacementSymbol);
-
-  if (hasProfile && hasBars) {
-    return { profiles, bars, succeededSymbols };
-  }
-
-  const nextProfiles = hasProfile ? profiles : [...profiles, replacementProfile()];
-  const nextBars = hasBars
-    ? bars
-    : [...bars, ...replacementBarsForDates(uniqueSortedDates(bars))];
-  const nextSucceededSymbols =
-    succeededSymbols && !succeededSymbols.includes(defaultCashReplacementSymbol)
-      ? [...succeededSymbols, defaultCashReplacementSymbol]
-      : succeededSymbols;
-
-  return {
-    profiles: nextProfiles,
-    bars: nextBars,
-    succeededSymbols: nextSucceededSymbols
-  };
-}
-
 export async function loadGeneratedDataset(
   fetcher: typeof fetch = fetch,
   url = generatedDatasetUrl()
@@ -228,22 +154,32 @@ export async function loadGeneratedDataset(
       return null;
     }
 
-    const succeededSymbols = stringArray(payload.succeededSymbols);
-    const { profiles, bars, succeededSymbols: supplementedSucceededSymbols } =
-      supplementCashReplacement(parsedProfiles, parsedBars, succeededSymbols);
+    const latestDate = typeof payload.latestDate === "string" ? payload.latestDate : undefined;
+    const requestedSymbols = stringArray(payload.requestedSymbols);
+    const reportedSucceeded = stringArray(payload.succeededSymbols);
+    const current = new Set(parsedBars.filter(bar => bar.date === latestDate && isTradedBar(bar)).map(bar => bar.symbol));
+    const succeededSymbols = (requestedSymbols ?? reportedSucceeded)?.filter(symbol =>
+      current.has(symbol) && (!reportedSucceeded || reportedSucceeded.includes(symbol)));
+    const failedSymbols = { ...stringRecord(payload.failedSymbols) };
+    for (const symbol of requestedSymbols ?? reportedSucceeded ?? []) {
+      if (!current.has(symbol)) failedSymbols[symbol] ??= "缺少当日有成交的有效行情";
+    }
 
     return {
       source: typeof payload.source === "string" ? payload.source : "generated",
       generatedAt:
-        typeof payload.generatedAt === "string" ? payload.generatedAt : new Date().toISOString(),
-      latestDate: typeof payload.latestDate === "string" ? payload.latestDate : undefined,
+        typeof payload.generatedAt === "string" ? payload.generatedAt : "",
+      latestDate,
       nextTradingDate: typeof payload.nextTradingDate === "string" ? payload.nextTradingDate : undefined,
-      requestedSymbols: stringArray(payload.requestedSymbols),
-      succeededSymbols: supplementedSucceededSymbols,
-      failedSymbols: stringRecord(payload.failedSymbols),
+      expectedLatestDate: typeof payload.expectedLatestDate === "string" ? payload.expectedLatestDate : undefined,
+      discoveryMode: typeof payload.discoveryMode === "string" ? payload.discoveryMode : undefined,
+      providers: stringRecord(payload.providers),
+      requestedSymbols,
+      succeededSymbols,
+      failedSymbols,
       universeSnapshots: membershipSnapshots(payload.universeSnapshots),
-      profiles,
-      bars
+      profiles: parsedProfiles,
+      bars: parsedBars
     };
   } catch {
     return null;

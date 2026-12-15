@@ -359,8 +359,8 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
       warnings.push(`${symbol} 缺少 ETF 元数据或行情数据。`);
       continue;
     }
-    if (input.config.rotationRules?.enabled && bars[findBarIndexAtOrBefore(bars, input.date)]?.date !== input.date) {
-      warnings.push(`${symbol} 缺少信号日行情，不参与本期涨幅排名。`);
+    if (bars[findBarIndexAtOrBefore(bars, input.date)]?.date !== input.date) {
+      warnings.push(`${symbol} 缺少信号日行情，不参与本期排名。`);
       continue;
     }
 

@@ -207,7 +207,10 @@ def validate_fetched_bars(bars: list[MarketBar], symbol: str, start: str, end: s
     result = sorted(selected.values(), key=lambda bar: bar.date)
     if not result or result[-1].date < end_iso:
         raise ValueError(f"{symbol} stale or empty response: latest={result[-1].date if result else None}, expected={end_iso}")
-    return result
+    if result[-1].volume <= 0 or result[-1].amount <= 0:
+        raise ValueError(f"{symbol} unverified trade on {end_iso}: nonpositive volume or turnover; suspension not confirmed")
+    first_traded = next(i for i, bar in enumerate(result) if bar.volume > 0 and bar.amount > 0)
+    return result[first_traded:]
 
 
 def unique_symbols(symbols: Iterable[str]) -> list[str]:
