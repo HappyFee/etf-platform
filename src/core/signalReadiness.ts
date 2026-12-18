@@ -25,6 +25,7 @@ export function signalReadiness(
     result("blocked", "暂停生成调仓计划", reason, missing);
   if (!liveData || /demo/i.test(dataset.source)) return blocked("没有已加载的真实行情。");
   if (config.kind !== "base") return blocked("组合只用于研究，未建立共享账户成交账本。");
+  if (config.portfolio.weighting === "symbol") return blocked("按标的固定配比目前仅用于研究回测。");
   if (!date || !next || next <= date || signal.date !== date || dataset.expectedLatestDate !== date)
     return blocked("交易日历、最新有效数据或信号日期未通过校验。");
   const executionStart = config.execution?.price === "next_open" ? "09:15" : "14:57";

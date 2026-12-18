@@ -185,3 +185,60 @@ export async function loadGeneratedDataset(
     return null;
   }
 }
+
+export const researchCodes = ["513500", "511260"] as const;
+
+export interface ResearchDataset {
+  source: string;
+  generatedAt: string;
+  startDate: string;
+  latestDate: string;
+  profiles: EtfProfile[];
+  bars: MarketBar[];
+  openingHalts: Record<string, string[]>;
+}
+
+export async function loadResearchDataset(fetcher: typeof fetch, baseUrl: string): Promise<ResearchDataset | null> {
+  try {
+    const response = await fetcher(`${baseUrl.replace(/\/?$/, "/")}data/research-etf-bars.generated.json`, { cache: "no-cache" });
+    if (!response.ok) return null;
+    const raw = await response.json();
+    const iso = (date: unknown): date is string => typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date);
+    if (raw?.schemaVersion !== 1 || typeof raw.source !== "string" || !Number.isFinite(Date.parse(raw.generatedAt)) ||
+        !iso(raw.startDate) || !iso(raw.latestDate) || raw.startDate > raw.latestDate ||
+        !Array.isArray(raw.bars) || !raw.bars.every(isMarketBar) ||
+        !Array.isArray(raw.profiles) || !raw.profiles.every(isProfile) ||
+        !Array.isArray(raw.openingHalts)) return null;
+    const profiles: EtfProfile[] = raw.profiles;
+    const bars: MarketBar[] = raw.bars;
+    const known = new Set<string>(researchCodes);
+    if (profiles.length !== known.size || !researchCodes.every(code => profiles.some(p => p.symbol === code))) return null;
+    const days = new Map<string, Set<string>>(researchCodes.map(code => [code, new Set()]));
+    for (const bar of bars) {
+      const set = days.get(bar.symbol);
+      if (!set || !iso(bar.date) || bar.date < raw.startDate || bar.date > raw.latestDate || set.has(bar.date) ||
+          ![bar.open, bar.high, bar.low, bar.close].every(v => Number.isFinite(v) && v > 0) ||
+          ![bar.volume, bar.amount].every(v => Number.isFinite(v) && v >= 0) ||
+          bar.low > Math.min(bar.open, bar.close) || bar.high < Math.max(bar.open, bar.close)) return null;
+      set.add(bar.date);
+    }
+    if (!researchCodes.every(code => days.get(code)?.has(raw.startDate) &&
+      bars.some(bar => bar.symbol === code && bar.date === raw.latestDate && isTradedBar(bar)))) return null;
+    const openingHalts: Record<string, string[]> = {};
+    const fullDay = new Map<string, Set<string>>(researchCodes.map(code => [code, new Set()]));
+    for (const event of raw.openingHalts) {
+      if (!event || !iso(event.date) || !known.has(event.symbol) ||
+          event.date < raw.startDate || event.date > raw.latestDate ||
+          days.get(event.symbol)?.has(event.date) === (event.fullDay === true) ||
+          typeof event.source !== "string" || !event.source.startsWith("https://www.sse.com.cn/")) return null;
+      if (event.fullDay === true) fullDay.get(event.symbol)?.add(event.date);
+      (openingHalts[event.date] ??= []).push(event.symbol);
+    }
+    const [a, b] = researchCodes.map(code => new Set([...days.get(code)!, ...fullDay.get(code)!]));
+    if (a.size !== b.size || [...a].some(d => !b.has(d))) return null;
+    return { source: raw.source, generatedAt: raw.generatedAt, startDate: raw.startDate,
+      latestDate: raw.latestDate, profiles, bars, openingHalts };
+  } catch {
+    return null;
+  }
+}

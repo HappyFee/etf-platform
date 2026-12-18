@@ -163,37 +163,39 @@ export function buildRobustnessReport({
   profiles,
   config,
   strategyBook,
-  universeSnapshots
+  universeSnapshots,
+  openingHalts
 }: {
   bars: MarketBar[];
   profiles: EtfProfile[];
   config: StrategyConfig;
   strategyBook: StrategyConfig[];
   universeSnapshots?: UniverseMembershipSnapshot[];
+  openingHalts?: Readonly<Record<string, readonly string[]>>;
 }): RobustnessReport {
   const stressedCost = runBacktest({
     bars,
     profiles,
     config: withExecutionStress(config),
     strategyBook,
-    universeSnapshots
+    universeSnapshots, openingHalts
   });
   const cases = [robustnessCase("成本+滑点压力", stressedCost)];
 
-  if (isBaseStrategy(config)) {
+  if (isBaseStrategy(config) && config.portfolio.weighting !== "symbol") {
     const shorterWindow = runBacktest({
       bars,
       profiles,
       config: withFirstWindow(config, 0.75),
       strategyBook,
-      universeSnapshots
+      universeSnapshots, openingHalts
     });
     const longerWindow = runBacktest({
       bars,
       profiles,
       config: withFirstWindow(config, 1.25),
       strategyBook,
-      universeSnapshots
+      universeSnapshots, openingHalts
     });
     cases.push(
       robustnessCase("首个窗口缩短25%", shorterWindow),
@@ -234,6 +236,7 @@ function causalityReplayCheck({
   config,
   strategyBook,
   universeSnapshots,
+  openingHalts,
   result
 }: {
   bars: MarketBar[];
@@ -241,6 +244,7 @@ function causalityReplayCheck({
   config: StrategyConfig;
   strategyBook: StrategyConfig[];
   universeSnapshots?: UniverseMembershipSnapshot[];
+  openingHalts?: Readonly<Record<string, readonly string[]>>;
   result: BacktestResult;
 }): ValidationCheck {
   if (!isBaseStrategy(config)) {
@@ -281,7 +285,7 @@ function causalityReplayCheck({
       profiles,
       config: replayConfig,
       strategyBook,
-      universeSnapshots
+      universeSnapshots, openingHalts
     });
     const expected = event.rankings
       .slice(0, 10)
@@ -312,6 +316,7 @@ export function buildValidationReport({
   config,
   strategyBook,
   universeSnapshots,
+  openingHalts,
   result
 }: {
   bars: MarketBar[];
@@ -319,6 +324,7 @@ export function buildValidationReport({
   config: StrategyConfig;
   strategyBook: StrategyConfig[];
   universeSnapshots?: UniverseMembershipSnapshot[];
+  openingHalts?: Readonly<Record<string, readonly string[]>>;
   result?: BacktestResult;
 }): ValidationReport {
   const dates = [...new Set(bars.map((bar) => bar.date))]
@@ -329,7 +335,7 @@ export function buildValidationReport({
         (!config.backtestEndDate || date <= config.backtestEndDate)
     );
   const fullResult =
-    result ?? runBacktest({ bars, profiles, config, strategyBook, universeSnapshots });
+    result ?? runBacktest({ bars, profiles, config, strategyBook, universeSnapshots, openingHalts });
   const signalViolations = fullResult.rebalances.filter(
     (event) =>
       !event.signalDate || !event.tradeDate || event.signalDate >= event.tradeDate
@@ -350,7 +356,7 @@ export function buildValidationReport({
       profiles,
       config,
       strategyBook,
-      universeSnapshots,
+      universeSnapshots, openingHalts,
       result: fullResult
     }),
     {
@@ -398,14 +404,14 @@ export function buildValidationReport({
     profiles,
     config: inSampleConfig,
     strategyBook,
-    universeSnapshots
+    universeSnapshots, openingHalts
   });
   const outOfSampleResult = runBacktest({
     bars,
     profiles,
     config: outOfSampleConfig,
     strategyBook,
-    universeSnapshots
+    universeSnapshots, openingHalts
   });
   const inSample = validationSegment(inSampleResult);
   const outOfSample = validationSegment(outOfSampleResult);

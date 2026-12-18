@@ -36,7 +36,8 @@ import {
   serializeSnapshotJson,
   snapshotFileStem
 } from "./core/backtestArchive";
-import { loadGeneratedDataset, sampleDataset } from "./core/dataSource";
+import { loadGeneratedDataset, loadResearchDataset, sampleDataset, type ResearchDataset } from "./core/dataSource";
+import { researchPresets, usesResearchSymbols } from "./core/researchStrategies";
 import {
   clearActiveAccount,
   loadAccountWorkspace,
@@ -309,7 +310,8 @@ export function App() {
   );
   const [activeStrategyId, setActiveStrategyId] = useState(initial.activeStrategyId);
   const [snapshots, setSnapshots] = useState<BacktestSnapshot[]>(initial.snapshots);
-  const [dataset, setDataset] = useState(sampleDataset);
+  const [primaryDataset, setDataset] = useState(sampleDataset);
+  const [research, setResearch] = useState<ResearchDataset | null>(null);
   const [signalClock, setSignalClock] = useState(() => Date.now());
   useEffect(() => {
     const sync = () => setSignalClock(Date.now());
@@ -384,6 +386,29 @@ export function App() {
       window.removeEventListener("focus", refresh);
     };
   }, [generatedUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const value = await loadResearchDataset(fetch, import.meta.env.BASE_URL);
+        if (!cancelled && value) setResearch(current => current?.generatedAt === value.generatedAt ? current : value);
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    window.addEventListener("focus", refresh);
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 120_000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     if (!supabase) {
@@ -564,6 +589,33 @@ export function App() {
 
   const deferredConfig = useDeferredValue(config);
   const deferredStrategies = useDeferredValue(strategies);
+  const researchSelected = usesResearchSymbols(deferredConfig, deferredStrategies);
+  const researchAllowed = deferredConfig.kind === "base" && deferredConfig.universeSelection?.mode !== "dynamic";
+  const researchBlocked = researchSelected && (!researchAllowed || !research || !primaryDataset.latestDate ||
+    dataLoadStatus !== "loaded");
+  const dataset = useMemo(() => {
+    if (!researchSelected) return primaryDataset;
+    if (researchBlocked || !research || !primaryDataset.latestDate)
+      return { ...primaryDataset, bars: [] };
+    const cutoff = research.latestDate < primaryDataset.latestDate ? research.latestDate : primaryDataset.latestDate;
+    const researchSymbols = new Set(research.profiles.map(p => p.symbol));
+    return {
+      ...primaryDataset,
+      source: `${primaryDataset.source} | 独立研究：${research.source}（截至 ${research.latestDate}）`,
+      latestDate: cutoff,
+      nextTradingDate: undefined,
+      profiles: [...primaryDataset.profiles.filter(p => !researchSymbols.has(p.symbol)), ...research.profiles],
+      bars: [...primaryDataset.bars.filter(b => !researchSymbols.has(b.symbol)), ...research.bars]
+        .filter(b => b.date <= cutoff)
+    };
+  }, [primaryDataset, research, researchSelected, researchBlocked]);
+  const openingHalts = researchSelected && !researchBlocked ? research?.openingHalts : undefined;
+  const labProfiles = useMemo(() => {
+    if (!research || config.kind !== "base" || config.universeSelection?.mode === "dynamic") return primaryDataset.profiles;
+    const codes = new Set(research.profiles.map(p => p.symbol));
+    return [...primaryDataset.profiles.filter(p => !codes.has(p.symbol)), ...research.profiles];
+  }, [primaryDataset.profiles, research, config]);
+
   const result = useMemo(
     () =>
       runBacktest({
@@ -572,9 +624,9 @@ export function App() {
         config: deferredConfig,
         strategyBook: deferredStrategies,
         universeSnapshots: dataset.universeSnapshots,
-        nextTradingDate: dataset.nextTradingDate
+        nextTradingDate: dataset.nextTradingDate, openingHalts
       }),
-    [deferredConfig, dataset, deferredStrategies]
+    [deferredConfig, dataset, deferredStrategies, openingHalts]
   );
   const calculationPending = config !== deferredConfig || strategies !== deferredStrategies;
   const resultsPending = calculationPending || dataLoadStatus === "loading";
@@ -588,12 +640,15 @@ export function App() {
         backtestStartDate: deferredConfig.kind === "base" && deferredConfig.rebalance.frequency === "interval"
           ? deferredConfig.backtestStartDate : undefined },
       strategyBook: deferredStrategies, universeSnapshots: dataset.universeSnapshots,
-      nextTradingDate: dataset.nextTradingDate
+      nextTradingDate: dataset.nextTradingDate, openingHalts
     });
-  }, [dataset, deferredConfig, deferredStrategies, result]);
-  const readiness = useMemo(() => signalReadiness(dataset, deferredConfig, signalResult.latestSignal,
+  }, [dataset, deferredConfig, deferredStrategies, result, openingHalts]);
+  const readiness = useMemo(() => researchSelected ? {
+    status: "blocked" as const, label: "只用于研究回测",
+    reason: "独立研究行情不参与模拟调仓计划。", missing: []
+  } : signalReadiness(dataset, deferredConfig, signalResult.latestSignal,
     dataLoadStatus === "loaded" && !calculationPending, signalClock),
-    [dataset, deferredConfig, signalResult, dataLoadStatus, calculationPending, signalClock]);
+    [dataset, deferredConfig, signalResult, dataLoadStatus, calculationPending, signalClock, researchSelected]);
   const dataQuality = useMemo(
     () => buildDataQualityReport(dataset.bars, dataset.profiles),
     [dataset]
@@ -605,9 +660,9 @@ export function App() {
         profiles: dataset.profiles,
         config: deferredConfig,
         strategyBook: deferredStrategies,
-        universeSnapshots: dataset.universeSnapshots
+        universeSnapshots: dataset.universeSnapshots, openingHalts
       }) : undefined,
-    [showBacktestReport, dataset, deferredConfig, deferredStrategies]
+    [showBacktestReport, dataset, deferredConfig, deferredStrategies, openingHalts]
   );
   const validation = useMemo(
     () => showBacktestReport ? buildValidationReport({
@@ -615,10 +670,10 @@ export function App() {
         profiles: dataset.profiles,
         config: deferredConfig,
         strategyBook: deferredStrategies,
-        universeSnapshots: dataset.universeSnapshots,
+        universeSnapshots: dataset.universeSnapshots, openingHalts,
         result
       }) : undefined,
-    [showBacktestReport, result, dataset, deferredConfig, deferredStrategies]
+    [showBacktestReport, result, dataset, deferredConfig, deferredStrategies, openingHalts]
   );
   const isDemoDataset = dataset.source.startsWith("demo");
   const symbolCoverage =
@@ -815,6 +870,14 @@ export function App() {
     setActiveTab("lab");
   }
 
+  function openResearchPreset(index: number) {
+    const preset = researchPresets[index];
+    const existing = strategies.find(strategy => strategy.id === preset.id);
+    if (!existing) setStrategies(current => [...current, cloneStrategy(preset)]);
+    setActiveStrategyId(preset.id);
+    navigateTo("overview");
+  }
+
   function duplicateActiveStrategy() {
     const next = cloneStrategy(config);
     next.id = uniqueId(config.kind === "composite" ? "composite" : "base");
@@ -919,11 +982,23 @@ export function App() {
         </div>
       )}
 
+      {researchSelected && (
+        <div className="data-source-notice" role="status">
+          {!researchAllowed ? "独立研究标的只支持基础策略的固定 ETF 池。"
+            : researchBlocked ? "独立研究行情或主行情未加载，本次不生成回测。"
+            : `仅用于历史研究：共同数据截至 ${dataLatestDate}。已录入的开盘停牌不模拟开盘成交；停牌记录并非完整历史。`}
+          {!researchBlocked && <a href="https://www.sse.com.cn/disclosure/dealinstruc/suspension/fund/" target="_blank" rel="noreferrer">上交所停复牌</a>}
+        </div>
+      )}
       <div className="workspace-navigation">
         <StrategySwitcher strategies={strategies} config={config} onSelect={setActiveStrategyId}
           onEdit={() => navigateTo("lab")} onCreateBase={createBaseStrategy}
           onCreateComposite={createCompositeStrategy} onDuplicate={duplicateActiveStrategy}
           onDelete={deleteActiveStrategy} />
+        <div className="tab-bar" aria-label="四资产研究范例">
+          <button className="tab-button" type="button" onClick={() => openResearchPreset(0)}>全天候固定配置</button>
+          <button className="tab-button" type="button" onClick={() => openResearchPreset(1)}>四资产动量轮动</button>
+        </div>
         <nav className="tab-bar" aria-label="平台导航">
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -957,6 +1032,7 @@ export function App() {
                 onExportCurrent={exportCurrentBacktest}
                 onExportSnapshot={exportSavedBacktest}
                 onSave={saveCurrentBacktest}
+                currentUnavailable={result.equityCurve.length === 0}
                 snapshots={snapshots}
               />
             }
@@ -975,7 +1051,7 @@ export function App() {
           <StrategyLab
             config={config}
             result={result}
-            profiles={dataset.profiles}
+            profiles={labProfiles}
             strategies={strategies}
             onChange={updateActiveStrategy}
             onViewBacktest={() => navigateTo("overview")}

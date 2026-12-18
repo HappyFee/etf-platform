@@ -11,7 +11,7 @@ export type FilterOperator = ">" | ">=" | "<" | "<=" | "between";
 
 export type RebalanceFrequency = "daily" | "weekly" | "monthly" | "interval";
 
-export type WeightingMethod = "equal" | "score" | "fixed";
+export type WeightingMethod = "equal" | "score" | "fixed" | "symbol";
 
 export type ExecutionPrice = "next_open" | "next_close";
 
@@ -123,6 +123,7 @@ export interface PortfolioConfig {
   investedWeight?: number;
   weighting: WeightingMethod;
   fixedWeights?: number[];
+  symbolWeights?: Record<string, number>;
 }
 
 export interface RotationRules {

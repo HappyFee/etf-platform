@@ -539,6 +539,10 @@ function BaseStrategyEditor({
     mode: config.universeSelection?.mode ?? "fixed"
   };
   const dynamicMode = dynamicUniverse.mode === "dynamic";
+  const symbolWeighting = config.portfolio.weighting === "symbol";
+  const symbolWeights = config.portfolio.symbolWeights ?? {};
+  const symbolTotal = config.universe.reduce((sum, symbol) => sum + (symbolWeights[symbol] ?? 0), 0);
+  const profileBySymbol = new Map(profiles.map(profile => [profile.symbol, profile]));
   const latestUniverse = result.latestSignal.universe;
   const recentUniverseHistory = [...(result.universeHistory ?? [])].slice(-6).reverse();
 
@@ -658,6 +662,7 @@ function BaseStrategyEditor({
             最大持仓数量（只）
             <input
               data-testid="maximum-positions"
+              disabled={symbolWeighting}
               max={100}
               min={1}
               type="number"
@@ -692,24 +697,30 @@ function BaseStrategyEditor({
           <label>
             仓位方式
             <select
+              data-testid="weighting-method"
               value={config.portfolio.weighting}
-              onChange={(event) =>
+              onChange={(event) => {
+                const weighting = event.target.value as WeightingMethod;
                 onChange({
                   ...config,
+                  universeSelection: weighting === "symbol" ? { ...dynamicUniverse, mode: "fixed" } : config.universeSelection,
+                  rotationRules: weighting === "symbol" && config.rotationRules
+                    ? { ...config.rotationRules, enabled: false } : config.rotationRules,
                   portfolio: {
                     ...config.portfolio,
-                    weighting: event.target.value as WeightingMethod,
+                    weighting,
                     fixedWeights: normalizeFixedWeights(
                       config.portfolio.fixedWeights ?? [],
                       config.portfolio.topN
                     )
                   }
-                })
-              }
+                });
+              }}
             >
               <option value="equal">等权</option>
               <option value="score">{config.rotationRules?.enabled ? "按排名" : "按得分"}</option>
-              <option value="fixed">固定比例</option>
+              <option value="fixed">按排名固定比例</option>
+              <option value="symbol">按 ETF 代码固定配比</option>
             </select>
           </label>
           <label>
@@ -818,6 +829,23 @@ function BaseStrategyEditor({
             </select>
           </label>
         </div>
+        {symbolWeighting && (
+          <div>
+            <p>仅用于研究。按固定池 ETF 代码配比，不经因子排名或轮动规则；目标配比需合计 100%。</p>
+            <div className="fixed-weight-list">
+              {config.universe.map(symbol => <label key={symbol}>
+                {profileBySymbol.get(symbol)?.name ?? symbol}（{symbol}）%
+                <input type="number" min={0} max={100} step={0.01}
+                  data-testid={`symbol-weight-${symbol}`}
+                  value={Number(((symbolWeights[symbol] ?? 0) * 100).toFixed(4))}
+                  onChange={event => onChange({ ...config, portfolio: { ...config.portfolio,
+                    symbolWeights: { ...symbolWeights, [symbol]: boundedNumber(Number(event.target.value), 0, 0, 100) / 100 }
+                  } })} />
+              </label>)}
+            </div>
+            <small data-testid="symbol-weight-total">合计 {Number((symbolTotal * 100).toFixed(4))}%</small>
+          </div>
+        )}
         {config.portfolio.weighting === "fixed" && (
           <div className="fixed-weight-list">
             {fixedWeights.map((weight, index) => (
@@ -846,7 +874,7 @@ function BaseStrategyEditor({
         )}
       </Section>
 
-      <RotationRulesEditor config={config} onChange={onChange} />
+      {!symbolWeighting && <RotationRulesEditor config={config} onChange={onChange} />}
     </>
   );
   const universe = (
@@ -872,6 +900,7 @@ function BaseStrategyEditor({
           <button
             className={dynamicMode ? "active" : ""}
             data-testid="dynamic-universe-mode"
+            disabled={symbolWeighting}
             onClick={() => updateDynamicUniverse({ mode: "dynamic" })}
             type="button"
           >
@@ -1153,7 +1182,9 @@ function BaseStrategyEditor({
       </Section>
     </>
   );
-  const factors = (
+  const factors = symbolWeighting ? <Section title="因子与筛选">
+    按 ETF 代码配比不使用因子与筛选。
+  </Section> : (
     <>
       {!config.rotationRules?.enabled && <Section
         title="因子权重与参数"

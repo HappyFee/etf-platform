@@ -28,12 +28,14 @@ function snapshotTime(createdAt: string): string {
 export function BacktestArchive({
   snapshots,
   onSave,
+  currentUnavailable = false,
   onExportCurrent,
   onExportSnapshot,
   onDelete
 }: {
   snapshots: BacktestSnapshot[];
   onSave: () => void;
+  currentUnavailable?: boolean;
   onExportCurrent: (format: BacktestExportFormat) => void;
   onExportSnapshot: (snapshot: BacktestSnapshot, format: BacktestExportFormat) => void;
   onDelete: (snapshotId: string) => void;
@@ -43,19 +45,19 @@ export function BacktestArchive({
       title="回测档案"
       action={
         <div className="archive-actions">
-          <button className="text-action" onClick={onSave} type="button">
+          <button className="text-action" onClick={onSave} disabled={currentUnavailable} type="button">
             <Save size={16} /> 保存快照
           </button>
           <button
             className="text-action"
-            onClick={() => onExportCurrent("json")}
+            onClick={() => onExportCurrent("json")} disabled={currentUnavailable}
             type="button"
           >
             <FileJson size={16} /> JSON
           </button>
           <button
             className="text-action"
-            onClick={() => onExportCurrent("csv")}
+            onClick={() => onExportCurrent("csv")} disabled={currentUnavailable}
             type="button"
           >
             <FileSpreadsheet size={16} /> CSV

@@ -94,7 +94,7 @@ async function runSmoke() {
       throw new Error("Confirmed deletion should remove the strategy");
     }
 
-    await page.locator(".tab-button").nth(1).click();
+    await page.locator('nav[aria-label="平台导航"] .tab-button').nth(1).click();
     await page.locator(".lab-grid").waitFor();
 
     const controls = await page.locator("select, input, button").count();
@@ -122,7 +122,7 @@ async function runSmoke() {
     await page.getByTestId("rebalance-interval").fill("5");
     await page.getByTestId("invested-weight").fill("60");
     await page.reload({ waitUntil: "networkidle" });
-    await page.locator(".tab-button").nth(1).click();
+    await page.locator('nav[aria-label="平台导航"] .tab-button').nth(1).click();
     if (await page.getByTestId("buy-count").inputValue() !== "2" ||
         await page.getByTestId("sell-match").inputValue() !== "all" ||
         await page.getByTestId("invested-weight").inputValue() !== "60" ||

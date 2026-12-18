@@ -52,6 +52,11 @@ jobs:
           SMOKE_PATH: /etf-platform/
           VITE_BASE_PATH: /etf-platform/
 
+      - name: Research ETF smoke test
+        run: node scripts/smoke-research.mjs
+        env:
+          VITE_BASE_PATH: /etf-platform/
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3

@@ -23,7 +23,8 @@ function strategySummary(config: StrategyConfig, rebalanceCount: number): string
       : config.rebalance.frequency === "weekly"
         ? `每周${["", "一", "二", "三", "四", "五"][config.rebalance.weeklyDay ?? 1]}调仓`
         : `每月${config.rebalance.monthlyDay ?? 1}日调仓`;
-  return `${rebalanceLabel} · Top ${config.portfolio.topN} · ${rebalanceCount} 次成交`;
+  const allocation = config.portfolio.weighting === "symbol" ? "按 ETF 代码配比" : `Top ${config.portfolio.topN}`;
+  return `${rebalanceLabel} · ${allocation} · ${rebalanceCount} 次成交`;
 }
 
 function backtestRange(result: BacktestResult): string {
@@ -89,6 +90,17 @@ export function Dashboard({
     0
   );
 
+  if (result.equityCurve.length === 0) {
+    return <div className="dashboard-layout">
+      <Section title="无法生成回测结果">
+        <div role="status" data-testid="backtest-unavailable">
+          {result.warnings.length > 0 ? <ul>{result.warnings.map(warning =>
+            <li key={warning}>{warning}</li>)}</ul> : "当前区间没有有效数据。"}
+        </div>
+      </Section>
+      {archive}
+    </div>;
+  }
   return (
     <div className="dashboard-layout">
       <section className="metric-grid" aria-label="核心指标">

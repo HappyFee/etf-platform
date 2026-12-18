@@ -36,6 +36,8 @@ interface RunBacktestInput {
   strategyBook?: StrategyConfig[];
   universeSnapshots?: UniverseMembershipSnapshot[];
   nextTradingDate?: string;
+  // Research input: confirmed secondary-market halts at the scheduled opening.
+  openingHalts?: Readonly<Record<string, readonly string[]>>;
 }
 
 interface DailyPortfolioReturn {
@@ -173,7 +175,8 @@ function portfolioPeriodReturn(
   endField: "open" | "close",
   holdings: Holding[],
   cashReturnAnnual: number,
-  dayFraction = 1
+  dayFraction = 1,
+  openMarkBeforeHalt?: (symbol: string) => number | undefined
 ): MarkedPortfolioReturn {
   const cashPeriodReturn = (cashReturnAnnual / 252) * dayFraction;
 
@@ -187,8 +190,10 @@ function portfolioPeriodReturn(
   const marked = holdings.map((holding) => {
     const startBar = marketLookup.getBar(holding.symbol, startDate);
     const endBar = marketLookup.getBar(holding.symbol, endDate);
-    const startPrice = startBar?.[startField] ?? marketLookup.lastClose(holding.symbol, startDate);
-    const endPrice = endBar?.[endField] ?? marketLookup.lastClose(holding.symbol, endDate);
+    const startPrice = (startField === "open" ? openMarkBeforeHalt?.(holding.symbol) : undefined)
+      ?? startBar?.[startField] ?? marketLookup.lastClose(holding.symbol, startDate);
+    const endPrice = (endField === "open" ? openMarkBeforeHalt?.(holding.symbol) : undefined)
+      ?? endBar?.[endField] ?? marketLookup.lastClose(holding.symbol, endDate);
     if (!startBar || !endBar) {
       warnings.push(`${endDate} ${holding.symbol} 缺少行情或没有有效成交；沿用最后有效估值，恢复时补计涨跌。`);
     }
@@ -449,7 +454,8 @@ function executeRebalance({
   execution,
   maximumPositions,
   maximumInvestedWeight,
-  replacementSymbol
+  replacementSymbol,
+  haltedAtOpen
 }: {
   previous: Holding[];
   target: Holding[];
@@ -462,6 +468,7 @@ function executeRebalance({
   maximumPositions?: number;
   maximumInvestedWeight?: number;
   replacementSymbol?: string;
+  haltedAtOpen?: ReadonlySet<string>;
 }): RebalanceExecution {
   const epsilon = 1e-10;
   const previousMap = new Map(previous.map((holding) => [holding.symbol, holding]));
@@ -479,6 +486,7 @@ function executeRebalance({
   let volumeLimits = 0;
   let cashLimits = 0;
   let missingQuotes = 0;
+  let openingHaltBlocks = 0;
   let positionLimits = 0;
   let allocationLimits = 0;
   const orders: SimulatedOrder[] = [];
@@ -488,15 +496,16 @@ function executeRebalance({
   const fees = (notional: number) => notional > epsilon
     ? Math.max(notional * feeRate, execution.minimumCommission) : 0;
   const cost = (notional: number) => fees(notional) + notional * slippageRate;
+  const isHalted = (symbol: string) => execution.price === "next_open" && haltedAtOpen?.has(symbol);
   const record = (symbol: string, side: SimulatedOrder["side"], requested: number,
     filled: number, reason?: string) => {
     const bar = marketLookup.getBar(symbol, tradeDate);
     const notional = filled * nav;
     orders.push({ symbol, side, requestedNotional: requested * nav, filledNotional: notional,
-      referencePrice: bar?.[execution.price === "next_open" ? "open" : "close"],
+      referencePrice: isHalted(symbol) ? undefined : bar?.[execution.price === "next_open" ? "open" : "close"],
       commission: fees(notional), slippage: notional * slippageRate, reason });
   };
-  const canTrade = (symbol: string) => isTradedBar(marketLookup.getBar(symbol, tradeDate));
+  const canTrade = (symbol: string) => !isHalted(symbol) && isTradedBar(marketLookup.getBar(symbol, tradeDate));
   let sellCosts = 0;
 
   for (const symbol of symbols) {
@@ -509,8 +518,10 @@ function executeRebalance({
 
     const requested = previousWeight - targetWeight;
     if (!canTrade(symbol)) {
-      missingQuotes += 1;
-      record(symbol, "sell", requested, 0, "缺少当日有效成交行情");
+      const halted = isHalted(symbol);
+      if (halted) openingHaltBlocks += 1;
+      else missingQuotes += 1;
+      record(symbol, "sell", requested, 0, halted ? "计划开盘时停牌" : "缺少当日有效成交行情");
       continue;
     }
     if (
@@ -576,8 +587,10 @@ function executeRebalance({
 
     const requested = targetWeight - previousWeight;
     if (!canTrade(symbol)) {
-      missingQuotes += 1;
-      record(symbol, "buy", requested, 0, "缺少当日有效成交行情");
+      const halted = isHalted(symbol);
+      if (halted) openingHaltBlocks += 1;
+      else missingQuotes += 1;
+      record(symbol, "buy", requested, 0, halted ? "计划开盘时停牌" : "缺少当日有效成交行情");
       continue;
     }
     const actualPositionCount = [...nextMap.values()].filter(holding =>
@@ -655,6 +668,9 @@ function executeRebalance({
   const costRate = (commissionAmount + slippageAmount) / nav;
   const postCostRatio = Math.max(1e-10, 1 - costRate);
   const warnings: string[] = [];
+  if (openingHaltBlocks > 0) {
+    warnings.push(`${tradeDate} 有 ${openingHaltBlocks} 笔交易因计划开盘时停牌，未成交。`);
+  }
   if (missingQuotes > 0) {
     warnings.push(`${tradeDate} 有 ${missingQuotes} 笔交易缺少有效成交行情，未成交。`);
   }
@@ -687,7 +703,7 @@ function executeRebalance({
       requestedTradedWeight <= epsilon
         ? 1
         : Math.min(1, tradedWeight / requestedTradedWeight),
-    constraintCount: priceLimitBlocks + volumeLimits + cashLimits + missingQuotes + positionLimits + allocationLimits,
+    constraintCount: priceLimitBlocks + volumeLimits + cashLimits + missingQuotes + positionLimits + allocationLimits + openingHaltBlocks,
     warnings
   };
 }
@@ -902,6 +918,7 @@ function attachBenchmark(curve: EquityPoint[], benchmark: BenchmarkResult): Equi
 }
 
 function warmupLength(config: BaseStrategyConfig): number {
+  if (config.portfolio.weighting === "symbol") return 0;
   const factorWindows = config.factors
     .map((factor) => factor.params?.window)
     .filter((value): value is number => typeof value === "number");
@@ -982,19 +999,42 @@ function emptyBacktestResult(warnings: string[]): BacktestResult {
 }
 
 function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig }): BacktestResult {
-  if (input.config.rotationRules?.enabled) {
+  const bySymbol = input.config.portfolio.weighting === "symbol";
+  const symbols = [...new Set(input.config.universe)];
+  const fixedWeights = input.config.portfolio.symbolWeights ?? {};
+  if (bySymbol && (input.config.universeSelection?.mode === "dynamic" || symbols.length === 0 ||
+      symbols.some(symbol => !Number.isFinite(fixedWeights[symbol]) || fixedWeights[symbol] <= 0) ||
+      Math.abs(symbols.reduce((sum, symbol) => sum + (fixedWeights[symbol] ?? 0), 0) - 1) > 1e-7)) {
+    return emptyBacktestResult(["按标的固定配比需要固定池、每只 ETF 的正权重，以及合计 100%。"]);
+  }
+  if (!bySymbol && input.config.rotationRules?.enabled) {
     const error = rotationRulesError(input.config.rotationRules);
     if (error) return emptyBacktestResult([`策略规则无效：${error}`]);
   }
   const barsBySymbol = groupBarsBySymbol(input.bars.filter(isTradedBar));
   const closeLookup = createCloseLookup(input.bars.filter(isTradedBar));
   const marketLookup = createMarketLookup(input.bars);
+  const unavailableSymbols = bySymbol ? symbols.filter(symbol => !barsBySymbol.has(symbol)) : [];
+  if (unavailableSymbols.length) return emptyBacktestResult([
+    `按标的固定配比缺少有效历史行情：${unavailableSymbols.join("、")}。不会重分配缺失标的的仓位。`
+  ]);
+  const profileBySymbol = new Map(input.profiles.map(profile => [profile.symbol, profile]));
+  const staticHoldings = () => applyCashReplacement(applyRiskConstraints(symbols.map(symbol => ({
+    symbol, name: profileBySymbol.get(symbol)?.name ?? symbol, weight: fixedWeights[symbol]
+  })), input.config), input.config, profileBySymbol);
+  const maximumPositions = bySymbol ? symbols.length : Math.max(0, Math.floor(input.config.portfolio.topN));
   const range = resolveBacktestRange(uniqueSortedDates(input.bars), input.config);
   const { dates, startIndex } = range;
 
   if (dates.length === 0 || startIndex >= dates.length) {
     return emptyBacktestResult(range.warnings);
   }
+  const absentInRange = bySymbol ? symbols.filter(symbol => !(barsBySymbol.get(symbol) ?? []).some(
+    bar => bar.date >= dates[startIndex] && bar.date <= dates.at(-1)!
+  )) : [];
+  if (absentInRange.length) return emptyBacktestResult([
+    `回测区间缺少固定配比标的有效行情：${absentInRange.join("、")}。`
+  ]);
 
   const execution = defaultExecution(input.config);
   const maximumInvestedWeight = Math.min(
@@ -1086,6 +1126,9 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
       const tradesToday = pendingTrade?.tradeDate === date;
 
       if (tradesToday && pendingTrade && execution.price === "next_open") {
+        const haltedAtOpen = new Set(input.openingHalts?.[date]);
+        const openMarkBeforeHalt = (symbol: string) => haltedAtOpen.has(symbol)
+          ? marketLookup.lastClose(symbol, previousDate) : undefined;
         const overnight = portfolioPeriodReturn(
           marketLookup,
           previousDate,
@@ -1094,7 +1137,8 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
           "open",
           holdings,
           input.config.risk.cashReturnAnnual,
-          0.5
+          0.5,
+          openMarkBeforeHalt
         );
         warnings.push(...overnight.warnings);
         equity *= 1 + overnight.dailyReturn;
@@ -1109,9 +1153,10 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
           portfolioValue: execution.initialCapital * equity,
           transactionCostBps: input.config.transactionCostBps,
           execution,
-          maximumPositions: Math.max(0, Math.floor(input.config.portfolio.topN)),
+          maximumPositions,
           maximumInvestedWeight,
-          replacementSymbol: input.config.risk.cashReplacementSymbol
+          replacementSymbol: input.config.risk.cashReplacementSymbol,
+          haltedAtOpen
         });
         warnings.push(...trade.warnings);
         equity *= 1 - trade.costRate;
@@ -1143,7 +1188,8 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
           "close",
           holdings,
           input.config.risk.cashReturnAnnual,
-          0.5
+          0.5,
+          openMarkBeforeHalt
         );
         warnings.push(...intraday.warnings);
         equity *= 1 + intraday.dailyReturn;
@@ -1172,7 +1218,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
             portfolioValue: execution.initialCapital * equity,
             transactionCostBps: input.config.transactionCostBps,
             execution,
-            maximumPositions: Math.max(0, Math.floor(input.config.portfolio.topN)),
+            maximumPositions,
             maximumInvestedWeight,
             replacementSymbol: input.config.risk.cashReplacementSymbol
           });
@@ -1210,13 +1256,18 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
     });
 
     if (shouldRebalance(dates, index, input.config.rebalance,
-      input.config.rotationRules?.enabled ? index !== startIndex : holdings.length > 0, startIndex)) {
+      (bySymbol || !input.config.rotationRules?.enabled) ? holdings.length > 0 : index !== startIndex, startIndex)) {
       const selectedUniverse = universeAt(date);
       if (holdings.some(holding => !marketLookup.getBar(holding.symbol, date))) {
         warnings.push(`${date} 持仓缺少有效行情；跳过本次模拟调仓，不自动清仓。`);
         continue;
       }
-      const evaluation = evaluateUniverse({
+      const missingStatic = bySymbol ? symbols.filter(symbol => !marketLookup.getBar(symbol, date)) : [];
+      if (missingStatic.length) {
+        warnings.push(`${date} 固定配比缺少有效行情（${missingStatic.join("、")}）；跳过整组调仓。`);
+        continue;
+      }
+      const evaluation = bySymbol ? { rows: [], warnings: [] } : evaluateUniverse({
         barsBySymbol,
         profiles: input.profiles,
         config: { ...input.config, universe: selectedUniverse.symbols },
@@ -1224,7 +1275,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
       });
       warnings.push(...evaluation.warnings);
 
-      const nextHoldings = holdingsFromRows(evaluation.rows, input.config, input.profiles, holdings);
+      const nextHoldings = bySymbol ? staticHoldings() : holdingsFromRows(evaluation.rows, input.config, input.profiles, holdings);
       const tradeDate = dates[index + 1];
       if (tradeDate) {
         pendingRebalance = {
@@ -1242,7 +1293,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
 
   const latestDate = dates.at(-1) ?? "";
   const latestUniverse = universeAt(latestDate);
-  const latestEvaluation = evaluateUniverse({
+  const latestEvaluation = bySymbol ? { rows: [], warnings: [] } : evaluateUniverse({
     barsBySymbol,
     profiles: input.profiles,
     config: { ...input.config, universe: latestUniverse.symbols },
@@ -1252,7 +1303,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
 
   const latestRebalance = rebalances.at(-1);
   const latestIsRebalance = isLatestScheduled(dates, input.config.rebalance, startIndex, input.nextTradingDate);
-  const latestHoldings = input.config.rotationRules?.enabled
+  const latestHoldings = bySymbol ? staticHoldings() : input.config.rotationRules?.enabled
     ? latestIsRebalance
       ? holdingsFromRows(latestEvaluation.rows, input.config, input.profiles, holdings)
       : holdings
@@ -1413,7 +1464,8 @@ function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrat
       profiles: input.profiles,
       config: childConfig,
       strategyBook: input.strategyBook,
-      universeSnapshots: input.universeSnapshots
+      universeSnapshots: input.universeSnapshots,
+      openingHalts: input.openingHalts
     });
     warnings.push(
       ...result.warnings.map((warning) => `${component.strategy.name}: ${warning}`)
