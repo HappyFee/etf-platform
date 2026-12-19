@@ -146,10 +146,14 @@ def expected_session_date(end: str | None = None, now: datetime | None = None) -
     return calendar.date_to_session(requested.isoformat(), direction="previous").strftime("%Y-%m-%d")
 
 
-def next_session_date(session: str) -> str:
+def next_session_date(session: str) -> str | None:
     import exchange_calendars as calendars
 
-    return calendars.get_calendar("XSHG").next_session(session).strftime("%Y-%m-%d")
+    calendar = calendars.get_calendar("XSHG")
+    if session == calendar.last_session.strftime("%Y-%m-%d"):
+        log(f"::warning::No verified trading session after {session}; publishing closes without a forward plan.")
+        return None
+    return calendar.next_session(session).strftime("%Y-%m-%d")
 
 
 def atomic_write_json(output: Path, payload: dict[str, Any]) -> None:

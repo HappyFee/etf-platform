@@ -23,3 +23,11 @@ class IndependentCoverageTest(unittest.TestCase):
     def test_inconsistent_ohlc_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "OHLC"):
             research.validate_history("513500", [self.bar("2026-12-17", high=9.5)], ["2026-12-17"])
+
+    def test_december_18_opening_halt_does_not_remove_valid_close(self):
+        event, = [event for event in research.OPENING_HALTS
+                  if event["symbol"] == "513500" and event["date"] == "2026-12-18"]
+        self.assertFalse(event.get("fullDay", False))
+        self.assertIn("513500_20261218_86PI.pdf", event["source"])
+        bars = [self.bar("2026-12-18")]
+        self.assertEqual(research.validate_history("513500", bars, ["2026-12-18"]), bars)

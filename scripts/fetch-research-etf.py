@@ -28,6 +28,9 @@ OPENING_HALTS = [{
     "date": "2026-12-17", "symbol": "513500",
     "source": "https://www.sse.com.cn/disclosure/dealinstruc/suspension/fund/",
 }, {
+    "date": "2026-12-18", "symbol": "513500",
+    "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-12-18/513500_20261218_86PI.pdf",
+}, {
     "date": "2026-12-01", "symbol": "513500",
     "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-12-01/513500_20261201_4FII.pdf",
 }]
