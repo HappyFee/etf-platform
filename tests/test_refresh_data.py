@@ -199,7 +199,7 @@ class RefreshSafeguards(unittest.TestCase):
             refresh.main()
 
     @unittest.skipUnless(importlib.util.find_spec("exchange_calendars"), "trading calendar dependency is not installed")
-    def test_year_end_close_can_write_data_with_no_forward_session(self):
+    def test_year_end_close_can_write_data_with_confirmed_next_session(self):
         with tempfile.TemporaryDirectory() as directory:
             output, report = Path(directory) / "bars.json", Path(directory) / "report.json"
             argv = [str(SCRIPT), "--symbols", "510300", "--start", "20261230", "--end", "20261231",
@@ -213,7 +213,26 @@ class RefreshSafeguards(unittest.TestCase):
             fetch.assert_called_once()
             payload = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(payload["latestDate"], "2026-12-31")
-            self.assertIsNone(payload["nextTradingDate"])
+            self.assertEqual(payload["nextTradingDate"], "2027-01-04")
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "success")
+
+    @unittest.skipUnless(importlib.util.find_spec("exchange_calendars"), "trading calendar dependency is not installed")
+    def test_first_january_session_refresh_queries_and_publishes_both_dates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, report = Path(directory) / "bars.json", Path(directory) / "report.json"
+            argv = [str(SCRIPT), "--symbols", "510300", "--start", "20261230", "--end", "20270104",
+                    "--output", str(output), "--report", str(report), "--symbol-sleep", "0", "--metadata-sleep", "0"]
+            now = datetime(2027, 1, 4, 18, tzinfo=refresh.CHINA_TIMEZONE)
+            original_expected = refresh.expected_session_date
+            with patch.object(sys, "argv", argv), patch.object(refresh, "expected_session_date",
+                    wraps=lambda end: original_expected(end, now)), patch.object(refresh, "fetch_symbol_with_retry",
+                    return_value=[bar(day="2026-12-30"), bar(day="2026-12-31"), bar(day="2027-01-04")]) as fetch:
+                refresh.main()
+            fetch.assert_called_once()
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(payload["latestDate"], "2027-01-04")
+            self.assertEqual(payload["nextTradingDate"], "2027-01-05")
+            self.assertEqual(payload["succeededSymbols"], ["510300"])
             self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "success")
 
     def test_stale_refresh_fails_and_preserves_old_data_and_reports_error(self):
@@ -296,16 +315,53 @@ class TradingCalendarTests(unittest.TestCase):
     def test_next_refresh_session_skips_the_national_holiday(self):
         self.assertEqual(refresh.next_session_date("2026-09-30"), "2026-10-08")
 
+    def test_cross_year_target_and_next_session(self):
+        cases = [
+            (2026,12,31,17,59,"2026-12-30"),
+            (2026,12,31,18,0,"2026-12-31"),
+            (2027,1,1,18,0,"2026-12-31"),
+            (2027,1,2,18,0,"2026-12-31"),
+            (2027,1,3,18,0,"2026-12-31"),
+            (2027,1,4,17,59,"2026-12-31"),
+            (2027,1,4,18,0,"2027-01-04"),
+        ]
+        for y,m,d,h,minute,expected in cases:
+            with self.subTest(y=y,m=m,d=d,h=h,minute=minute):
+                now = datetime(y,m,d,h,minute,tzinfo=refresh.CHINA_TIMEZONE)
+                self.assertEqual(refresh.expected_session_date(now=now), expected)
+        self.assertEqual(refresh.next_session_date("2026-12-31"), "2027-01-04")
+        self.assertEqual(refresh.next_session_date("2027-01-04"), "2027-01-05")
+
+    def test_2027_holiday_reopenings_and_mainland_only(self):
+        sessions = refresh.verified_sessions_in_range("2027-01-01","2027-12-31")
+        self.assertEqual(len(sessions),243)
+        self.assertEqual(sessions[0],"2027-01-04")
+        self.assertNotIn("2027-02-05", sessions)
+        self.assertEqual(refresh.expected_session_date(now=datetime(2027,2,5,19,tzinfo=refresh.CHINA_TIMEZONE)), "2027-02-04")
+        self.assertNotIn("2027-01-01", sessions)
+        self.assertEqual(sessions[-1],"2027-12-31")
+        for before,after in [("2027-02-04","2027-02-15"),("2027-04-02","2027-04-06"),
+                             ("2027-04-30","2027-05-06"),("2027-06-08","2027-06-10"),
+                             ("2027-09-14","2027-09-16"),("2027-09-30","2027-10-08")]:
+            self.assertEqual(refresh.next_session_date(before),after)
+        for day in ["2027-03-26","2027-03-29","2027-12-24","2027-12-31"]:
+            self.assertIn(day,sessions) # Hong Kong-only holiday/half-day exclusions not used.
+        for day in ["2027-01-31","2027-02-14","2027-05-08","2027-09-26","2027-10-09"]:
+            self.assertNotIn(day,sessions) # Weekend makeup days are not exchange sessions.
+
     def test_last_known_session_can_publish_without_inventing_next_session(self):
-        now = datetime(2026, 12, 31, 19, tzinfo=refresh.CHINA_TIMEZONE)
-        self.assertEqual(refresh.expected_session_date(now=now), "2026-12-31")
-        self.assertIsNone(refresh.next_session_date("2026-12-31"))
+        now = datetime(2027,12,31,19,tzinfo=refresh.CHINA_TIMEZONE)
+        self.assertEqual(refresh.expected_session_date(now=now), "2027-12-31")
+        self.assertIsNone(refresh.next_session_date("2027-12-31"))
 
     def test_future_date_outside_verified_calendar_cannot_be_clamped_to_stale_close(self):
-        from exchange_calendars.errors import DateOutOfBounds
-        now = datetime(2027, 1, 4, 19, tzinfo=refresh.CHINA_TIMEZONE)
-        with self.assertRaises(DateOutOfBounds):
+        now = datetime(2028,1,1,19,tzinfo=refresh.CHINA_TIMEZONE)
+        with self.assertRaisesRegex(ValueError, "No verified"):
             refresh.expected_session_date(now=now)
+        with self.assertRaises(ValueError):
+            refresh.verified_sessions_in_range("2027-12-31","2028-01-04")
+        with self.assertRaises(ValueError):
+            refresh.next_session_date("2028-01-04")
 
     def test_weekends_holidays_and_china_midnight(self):
         for now, expected in [

@@ -987,6 +987,12 @@ export function App() {
           {!researchAllowed ? "独立研究标的只支持基础策略的固定 ETF 池。"
             : researchBlocked ? "独立研究行情或主行情未加载，本次不生成回测。"
             : `仅用于历史研究：共同数据截至 ${dataLatestDate}。已录入的开盘停牌不模拟开盘成交；停牌记录并非完整历史。`}
+          {!researchBlocked && research?.openingHaltLookup && <span>
+            最近停牌查询（{research.openingHaltLookup.from} 至 {research.openingHaltLookup.through}）：
+            {Object.entries(research.openingHaltLookup.statusBySymbol).map(([code, status]) =>
+              `${code} ${status === "checked" ? "查询成功" : "未核实（保留已知记录）"}`).join("；")}。
+            查询无记录不代表已验证开盘可交易。
+          </span>}
           {!researchBlocked && <a href="https://www.sse.com.cn/disclosure/dealinstruc/suspension/fund/" target="_blank" rel="noreferrer">上交所停复牌</a>}
         </div>
       )}

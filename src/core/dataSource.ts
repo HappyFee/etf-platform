@@ -196,6 +196,25 @@ export interface ResearchDataset {
   profiles: EtfProfile[];
   bars: MarketBar[];
   openingHalts: Record<string, string[]>;
+  openingHaltLookup?: {from: string; through: string; statusBySymbol: Record<string, "checked" | "unavailable">};
+}
+
+function isOfficialHaltSource(source: unknown, symbol: string, date: string): boolean {
+  if (typeof source !== "string") return false;
+  try {
+    const url = new URL(source);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+    if (url.hostname === "query.sse.com.cn") {
+      const day = date.replaceAll("-", "");
+      return url.pathname === "/sseQuery/commonSoaQuery.do" &&
+        url.searchParams.get("sqlId") === "SSE_PL_JYTS_TFPXX_JJ" &&
+        url.searchParams.get("secCode") === symbol &&
+        url.searchParams.get("startDate") === day && url.searchParams.get("endDate") === day;
+    }
+    if (url.hostname === "www.sse.com.cn") return url.pathname.startsWith("/disclosure/");
+    return url.hostname === "dataclouds.cninfo.com.cn" &&
+      /^\/sjother2\/fund\/\d{4}\/\d{8}\/[a-f0-9]{32}\.pdf$/i.test(url.pathname);
+  } catch { return false; }
 }
 
 export async function loadResearchDataset(fetcher: typeof fetch, baseUrl: string): Promise<ResearchDataset | null> {
@@ -230,14 +249,21 @@ export async function loadResearchDataset(fetcher: typeof fetch, baseUrl: string
       if (!event || !iso(event.date) || !known.has(event.symbol) ||
           event.date < raw.startDate || event.date > raw.latestDate ||
           days.get(event.symbol)?.has(event.date) === (event.fullDay === true) ||
-          typeof event.source !== "string" || !event.source.startsWith("https://www.sse.com.cn/")) return null;
+          !isOfficialHaltSource(event.source, event.symbol, event.date)) return null;
       if (event.fullDay === true) fullDay.get(event.symbol)?.add(event.date);
       (openingHalts[event.date] ??= []).push(event.symbol);
     }
     const [a, b] = researchCodes.map(code => new Set([...days.get(code)!, ...fullDay.get(code)!]));
     if (a.size !== b.size || [...a].some(d => !b.has(d))) return null;
+    const lookup = raw.openingHaltLookup;
+    const openingHaltLookup = lookup && iso(lookup.from) && iso(lookup.through) &&
+      lookup.from >= raw.startDate && lookup.through === raw.latestDate && lookup.from <= lookup.through &&
+      researchCodes.every(code => ["checked", "unavailable"].includes(lookup.statusBySymbol?.[code]))
+      ? {from: lookup.from, through: lookup.through, statusBySymbol: Object.fromEntries(
+          researchCodes.map(code => [code, lookup.statusBySymbol[code]]))}
+      : undefined;
     return { source: raw.source, generatedAt: raw.generatedAt, startDate: raw.startDate,
-      latestDate: raw.latestDate, profiles, bars, openingHalts };
+      latestDate: raw.latestDate, profiles, bars, openingHalts, openingHaltLookup };
   } catch {
     return null;
   }

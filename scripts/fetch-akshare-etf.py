@@ -134,26 +134,78 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def expected_session_date(end: str | None = None, now: datetime | None = None) -> str:
-    import exchange_calendars as calendars
+# 2027 mainland A-share market holiday schedule, announced 2026-12-23.
+# SZSE original 深证会〔2026〕492号:
+# https://www.szse.cn/disclosure/notice/general/t20261223_624535.html
+# SSE notice (2026-12-23, 4229): https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml
+# ChinaClear corroboration:
+# https://m.chinaclear.cn/zdjs/gszb/202612/ca78489cca5d4d3fb8bcee53319eca75.shtml
+# This is the announced schedule, not a prediction beyond 2027 or a Hong Kong calendar.
+CALENDAR_2027_START = date(2027, 1, 1)
+CALENDAR_VERIFIED_THROUGH = date(2027, 12, 31)
+CLOSURES_2027 = frozenset(date(2027, month, day) for month, day in (
+    (1, 1), (2, 5), (2, 8), (2, 9), (2, 10), (2, 11), (2, 12),
+    (4, 5), (5, 3), (5, 4), (5, 5), (6, 9), (9, 15),
+    (10, 1), (10, 4), (10, 5), (10, 6), (10, 7),
+))
 
+
+def verified_2027_sessions() -> tuple[str, ...]:
+    days = (CALENDAR_2027_START + timedelta(days=i)
+            for i in range((CALENDAR_VERIFIED_THROUGH - CALENDAR_2027_START).days + 1))
+    return tuple(d.isoformat() for d in days if d.weekday() < 5 and d not in CLOSURES_2027)
+
+
+def verified_sessions_in_range(start: str, end: str) -> tuple[str, ...]:
+    """Same bounded A-share calendar for target lookup and both history collectors."""
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if first > last or last > CALENDAR_VERIFIED_THROUGH:
+        raise ValueError(f"Unverified or invalid calendar interval: {start} through {end}")
+    history: tuple[str, ...] = ()
+    if first < CALENDAR_2027_START:
+        import exchange_calendars as calendars
+        historical_end = min(last, CALENDAR_2027_START - timedelta(days=1))
+        # Keep the last historical trading day in the calendar even when
+        # the request range ends on a weekend/holiday or is a single day.
+        calendar = calendars.get_calendar("XSHG", start=min(first, date(2026, 12, 30)).isoformat(),
+                                         end="2026-12-31")
+        history = tuple(day for d in calendar.sessions
+                        if start <= (day := d.strftime("%Y-%m-%d")) <= historical_end.isoformat())
+    return history + tuple(day for day in verified_2027_sessions() if start <= day <= end)
+
+
+def expected_session_date(end: str | None = None, now: datetime | None = None) -> str:
     current = (now or datetime.now(CHINA_TIMEZONE)).astimezone(CHINA_TIMEZONE)
     completed = current.date()
     if current.time() < day_time(18):
         completed -= timedelta(days=1)
     requested = min(date.fromisoformat(f"{end[:4]}-{end[4:6]}-{end[6:8]}"), completed) if end else completed
-    calendar = calendars.get_calendar("XSHG")
-    return calendar.date_to_session(requested.isoformat(), direction="previous").strftime("%Y-%m-%d")
+    if requested > CALENDAR_VERIFIED_THROUGH:
+        raise ValueError(f"No verified trading calendar for {requested.isoformat()}")
+    if requested >= CALENDAR_2027_START:
+        sessions = verified_sessions_in_range("2026-12-31", requested.isoformat())
+        if not sessions:
+            raise ValueError("Missing calendar boundary session")
+        return sessions[-1]
+    import exchange_calendars as calendars
+    return calendars.get_calendar("XSHG").date_to_session(requested.isoformat(), direction="previous").strftime("%Y-%m-%d")
 
 
 def next_session_date(session: str) -> str | None:
+    day = date.fromisoformat(session)
+    if day > CALENDAR_VERIFIED_THROUGH:
+        raise ValueError(f"No verified trading calendar for {session}")
+    if day >= date(2026, 12, 31):
+        sessions = verified_sessions_in_range("2026-12-31", CALENDAR_VERIFIED_THROUGH.isoformat())
+        if session not in sessions:
+            raise ValueError(f"Not a verified trading session: {session}")
+        index = sessions.index(session)
+        if index == len(sessions) - 1:
+            log(f"::warning::No verified trading session after {session}; publishing closes without a forward plan.")
+            return None
+        return sessions[index + 1]
     import exchange_calendars as calendars
-
-    calendar = calendars.get_calendar("XSHG")
-    if session == calendar.last_session.strftime("%Y-%m-%d"):
-        log(f"::warning::No verified trading session after {session}; publishing closes without a forward plan.")
-        return None
-    return calendar.next_session(session).strftime("%Y-%m-%d")
+    return calendars.get_calendar("XSHG").next_session(session).strftime("%Y-%m-%d")
 
 
 def atomic_write_json(output: Path, payload: dict[str, Any]) -> None:
