@@ -1,5 +1,5 @@
 import { maxDrawdown, mean, rollingReturns, safeDivide, standardDeviation } from "./math";
-import { rotationRulesError } from "./rotation";
+import { compareRotation, rotationRulesError, trendQuality } from "./rotation";
 import type {
   BaseStrategyConfig,
   EtfProfile,
@@ -14,6 +14,7 @@ import type {
 } from "./types";
 
 interface EvaluateUniverseInput {
+  rotationDates?: string[];
   barsBySymbol: Map<string, MarketBar[]>;
   profiles: EtfProfile[];
   config: BaseStrategyConfig;
@@ -90,7 +91,8 @@ function movingAverageAmount(
   if (index < window - 1) {
     return null;
   }
-  return mean(bars.slice(index - window + 1, index + 1).map((bar) => bar.amount));
+  const period = bars.slice(index - window + 1, index + 1);
+  return period.some(bar => bar.estimatedAmount) ? null : mean(period.map(bar => bar.amount));
 }
 
 function trendSlope(bars: MarketBar[], index: number, window: number): number | null {
@@ -297,9 +299,13 @@ function normalizeFactor(
   const denominator = Math.max(1, finite.length - 1);
   const normalized = new Map<string, number>();
 
-  finite.forEach((item, index) => {
-    normalized.set(item.row.symbol, finite.length === 1 ? 1 : 1 - index / denominator);
-  });
+  for (let start = 0; start < finite.length;) {
+    let end = start + 1;
+    while (end < finite.length && finite[end].value === finite[start].value) end++;
+    const score = finite.length === 1 ? 1 : 1 - (start + end - 1) / (2 * denominator);
+    for (let i = start; i < end; i++) normalized.set(finite[i].row.symbol, score);
+    start = end;
+  }
 
   for (const row of rows) {
     const raw = rawValues.get(row.symbol) ?? null;
@@ -320,7 +326,7 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
   const warnings: string[] = [];
   if (input.config.rotationRules?.enabled) {
     const error = rotationRulesError(input.config.rotationRules);
-    if (error) return { date: input.date, rows: [], warnings: [`策略规则无效：${error}`] };
+    if (error) return { date: input.date, rows: [], incomplete: true, warnings: [`策略规则无效：${error}`] };
   }
   const requestedActiveFactors = (input.config.rotationRules?.enabled
     ? [{ id: "return", enabled: true, weight: 1, direction: "desc" as const,
@@ -344,11 +350,12 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
 
   if (requestedActiveFactors.length === 0 || activeFactors.length === 0) {
     warnings.push("至少需要启用一个权重大于 0 的因子。");
-    return { date: input.date, rows: [], warnings: uniqueWarnings(warnings) };
+    return { date: input.date, rows: [], incomplete: true, warnings: uniqueWarnings(warnings) };
   }
 
   const profileBySymbol = new Map(input.profiles.map((profile) => [profile.symbol, profile]));
   const rows: EvaluationRow[] = [];
+  let incomplete = warnings.length > 0 || !input.config.universe.length;
 
   for (const symbol of new Set(input.config.universe)) {
     if (input.config.rotationRules?.enabled && symbol === input.config.risk.cashReplacementSymbol) continue;
@@ -356,10 +363,12 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
     const bars = input.barsBySymbol.get(symbol);
 
     if (!profile || !bars) {
+      incomplete = true;
       warnings.push(`${symbol} 缺少 ETF 元数据或行情数据。`);
       continue;
     }
     if (bars[findBarIndexAtOrBefore(bars, input.date)]?.date !== input.date) {
+      incomplete = true;
       warnings.push(`${symbol} 缺少信号日行情，不参与本期排名。`);
       continue;
     }
@@ -367,24 +376,39 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
     const filterValues: Record<string, number | null> = {};
     const passesFilters = input.config.filters.every((filter: FilterRule) => {
       const value = computeFactorValue(filter.factorId, bars, input.date, filter.params);
+      if (value === null || !Number.isFinite(value)) incomplete = true;
       filterValues[filter.factorId] = value;
       return compareFilter(value, filter.operator, filter.value, filter.value2);
     });
 
+    if (passesFilters && activeFactors.some(({selection: f}) =>
+      !Number.isFinite(computeFactorValue(f.id, bars, input.date, f.params)))) {
+      incomplete = true;
+      warnings.push(`${symbol} 有效因子历史不足或成交额未经确认。`);
+      continue;
+    }
     if (!passesFilters) {
       continue;
     }
 
-    const periodReturn = input.config.rotationRules?.enabled
-      ? computeFactorValue("return", bars, input.date, { window: input.config.rotationRules.window })
-      : undefined;
-    if (input.config.rotationRules?.enabled && (periodReturn == null || !Number.isFinite(periodReturn))) {
-      continue;
+    const rules = input.config.rotationRules;
+    let metrics = {};
+    if (rules?.enabled) {
+      const end = findBarIndexAtOrBefore(bars, input.date) + 1;
+      const window = bars.slice(Math.max(0, end - rules.window - 1), end);
+      const trend = rules.ranking === "trend" ? trendQuality(window.map(b => b.close)) : {};
+      if (!trend || window.length !== rules.window + 1 ||
+          (input.rotationDates && window.some((b, i) => b.date !== input.rotationDates![i]))) {
+        incomplete = true;
+        warnings.push(`${symbol} 轮动窗口缺少连续有效行情，已暂停排名调仓。`);
+        continue;
+      }
+      metrics = { periodReturn: window.at(-1)!.close / window[0].close - 1, ...trend };
     }
 
     rows.push({
       symbol,
-      periodReturn: periodReturn ?? undefined,
+      ...metrics,
       name: profile.name,
       category: profile.category,
       score: 0,
@@ -396,7 +420,7 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
 
   if (rows.length === 0) {
     warnings.push("过滤条件移除了所有 ETF，当前日期无法生成持仓。");
-    return { date: input.date, rows, warnings: uniqueWarnings(warnings) };
+    return { date: input.date, rows, incomplete, warnings: uniqueWarnings(warnings) };
   }
 
   for (const active of activeFactors) {
@@ -428,14 +452,14 @@ export function evaluateUniverse(input: EvaluateUniverseInput): EvaluationResult
   }
 
   if (input.config.rotationRules?.enabled) {
-    rows.sort((left, right) => (right.periodReturn! - left.periodReturn!) || left.symbol.localeCompare(right.symbol));
+    rows.sort(compareRotation);
     rows.forEach((row, index) => {
       row.score = (rows.length - index) / rows.length;
       row.factorScores[activeFactors[0].scoreKey].normalized = row.score;
     });
   } else {
-    rows.sort((left, right) => right.score - left.score);
+    rows.sort((left, right) => right.score - left.score || left.symbol.localeCompare(right.symbol));
   }
 
-  return { date: input.date, rows, warnings: uniqueWarnings(warnings) };
+  return { date: input.date, rows, incomplete, warnings: uniqueWarnings(warnings) };
 }

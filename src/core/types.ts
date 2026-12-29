@@ -16,6 +16,8 @@ export type WeightingMethod = "equal" | "score" | "fixed" | "symbol";
 export type ExecutionPrice = "next_open" | "next_close";
 
 export interface MarketBar {
+  estimatedAmount?: boolean;
+  unsafeTransition?: boolean;
   symbol: string;
   date: string;
   open: number;
@@ -127,6 +129,7 @@ export interface PortfolioConfig {
 }
 
 export interface RotationRules {
+  ranking?: "return" | "trend";
   enabled: boolean;
   window: number;
   buy: {
@@ -156,6 +159,7 @@ export interface ExecutionConfig {
   slippageBps: number;
   initialCapital?: number;
   minimumCommission?: number;
+  rebalanceBand?: number;
   maxParticipationRate?: number;
   priceLimitThreshold?: number;
 }
@@ -233,6 +237,8 @@ export interface FactorScoreDetail {
 
 export interface EvaluationRow {
   periodReturn?: number;
+  trendScore?: number;
+  rSquared?: number;
   symbol: string;
   name: string;
   category: string;
@@ -243,6 +249,7 @@ export interface EvaluationRow {
 }
 
 export interface EvaluationResult {
+  incomplete?: boolean;
   date: string;
   rows: EvaluationRow[];
   warnings: string[];
@@ -375,6 +382,7 @@ export interface ValidationReport {
 }
 
 export interface LatestSignal {
+  decision?: "DATA_INVALID" | "NOT_SCHEDULED" | "VALID_NO_CANDIDATE" | "TARGET";
   date: string;
   holdings: Holding[];
   rankings: EvaluationRow[];

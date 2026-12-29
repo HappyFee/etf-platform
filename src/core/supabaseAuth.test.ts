@@ -63,6 +63,7 @@ describe("supabase auth adapter", () => {
           },
           maybeSingle: async () => ({
             data: {
+              revision: 1,
               strategies: defaultStrategies,
               active_strategy_id: "missing"
             },
@@ -73,52 +74,36 @@ describe("supabase auth adapter", () => {
     };
 
     await expect(loadSupabaseWorkspace(client, "user-1")).resolves.toEqual({
+      revision: 1,
       strategies: defaultStrategies,
       activeStrategyId: defaultStrategies[0].id,
       snapshots: []
     });
     expect(calls).toEqual([
       "from:strategy_workspaces",
-      "select:strategies, active_strategy_id",
+      "select:strategies, active_strategy_id, revision",
       "eq:user_id:user-1"
     ]);
   });
 
-  test("saves a workspace with an upsert scoped to the Supabase user", async () => {
-    const upserts: unknown[] = [];
-    const workspace = {
-      strategies: defaultStrategies,
-      activeStrategyId: defaultStrategies[0].id,
-      snapshots: []
-    };
-    const client = {
-      from(table: string) {
-        return {
-          upsert: async (row: unknown) => {
-            upserts.push({ table, row });
-            return { error: null };
-          }
-        };
-      }
-    };
-
-    await saveSupabaseWorkspace(client, "user-1", workspace);
-
-    expect(upserts).toEqual([
-      {
-        table: "strategy_workspaces",
-        row: {
-          user_id: "user-1",
-          strategies: {
-            version: 2,
-            strategies: defaultStrategies,
-            snapshots: []
-          },
-          active_strategy_id: defaultStrategies[0].id
-        }
-      }
-    ]);
+  test("CAS never falls back to upsert on conflict", async () => {
+    const workspace = { strategies: defaultStrategies, activeStrategyId: defaultStrategies[0].id, snapshots: [] };
+    const client = { rpc: async (name: string, args: unknown) => {
+      expect(name).toBe("save_workspace");
+      expect(args).toMatchObject({ expected_revision: 2, owner_id: "user-1" });
+      return { data: null, error: null };
+    }};
+    await expect(saveSupabaseWorkspace(client, "user-1", workspace, 2)).rejects.toThrow("版本冲突");
   });
+
+  test.each([[], {}, { version: 2, strategies: defaultStrategies, snapshots: [{}] }])(
+    "malformed rows are not missing workspaces: %j", async (strategies) => {
+      const client = { from: () => ({ select: () => ({ eq: () => ({
+        maybeSingle: async () => ({ data: { strategies, revision: 1, active_strategy_id: "" }, error: null })
+      }) }) }) };
+      await expect(loadSupabaseWorkspace(client, "a")).rejects.toThrow();
+    }
+  );
 
   test("loads versioned cloud snapshots from the existing JSONB column", async () => {
     const snapshot = {
@@ -155,6 +140,7 @@ describe("supabase auth adapter", () => {
           },
           maybeSingle: async () => ({
             data: {
+              revision: 1,
               strategies: {
                 version: 2,
                 strategies: defaultStrategies,

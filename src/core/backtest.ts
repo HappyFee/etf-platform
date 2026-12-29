@@ -54,6 +54,7 @@ interface ResolvedExecutionConfig {
   slippageBps: number;
   initialCapital: number;
   minimumCommission: number;
+  rebalanceBand: number;
   maxParticipationRate: number;
   priceLimitThreshold: number;
 }
@@ -112,9 +113,10 @@ export function createCloseLookup(bars: MarketBar[]): CloseLookup {
     closesBySymbol.set(bar.symbol, closesByDate);
   }
 
+  const marks = createMarketLookup(bars);
   return {
     getClose(symbol: string, date: string): number | null {
-      return closesBySymbol.get(symbol)?.get(date) ?? null;
+      return closesBySymbol.get(symbol)?.get(date) ?? marks.lastClose(symbol, date) ?? null;
     }
   };
 }
@@ -152,6 +154,7 @@ function defaultExecution(config: StrategyConfig): ResolvedExecutionConfig {
     price: config.execution?.price ?? "next_close",
     slippageBps: Math.max(0, config.execution?.slippageBps ?? 3),
     initialCapital: Math.max(1, config.execution?.initialCapital ?? 100_000),
+    rebalanceBand: Math.min(1, Math.max(0, config.execution?.rebalanceBand ?? 0)),
     minimumCommission: Math.max(
       0,
       config.execution?.minimumCommission ?? (config.kind === "composite" ? 0 : 5)
@@ -242,7 +245,7 @@ function isBaseStrategy(config: StrategyConfig): config is BaseStrategyConfig {
   return config.kind !== "composite";
 }
 
-function holdingsFromRows(
+export function holdingsFromRows(
   rows: EvaluationRow[],
   config: BaseStrategyConfig,
   profiles: EtfProfile[],
@@ -304,7 +307,7 @@ function applyCashReplacement(
   }
 
   const investedWeight = holdings.reduce((total, holding) => total + holding.weight, 0);
-  const idleWeight = Math.max(0, 1 - investedWeight);
+  const idleWeight = Math.max(0, 1 - Math.max(0, config.risk.minCashWeight ?? 0) - investedWeight);
   if (idleWeight <= 0.0001) {
     return holdings;
   }
@@ -404,11 +407,11 @@ function tradeBlockedByPriceLimit(
   const tradeBar = marketLookup.getBar(symbol, tradeDate);
   const tradePrice = execution.price === "next_open" ? tradeBar?.open : tradeBar?.close;
   if (!previousBar?.close || !tradePrice || !tradeBar) {
-    return false;
+    return true;
   }
 
   const move = tradePrice / previousBar.close - 1;
-  const threshold = execution.priceLimitThreshold * 0.995;
+  const threshold = execution.priceLimitThreshold - 1e-10;
   const reachesDirectionalLimit = direction > 0 ? move >= threshold : move <= -threshold;
   if (!reachesDirectionalLimit) {
     return false;
@@ -418,8 +421,7 @@ function tradeBlockedByPriceLimit(
     return true;
   }
 
-  const range = Math.abs(tradeBar.high - tradeBar.low) / Math.max(0.0001, tradePrice);
-  return range < 0.0005;
+  return tradeBar.high === tradeBar.low;
 }
 
 function orderCapacityWeight(
@@ -435,7 +437,9 @@ function orderCapacityWeight(
   }
 
   const liquidityDate = execution.price === "next_open" ? previousDate : tradeDate;
-  const amount = marketLookup.getBar(symbol, liquidityDate)?.amount;
+  const liquidity = marketLookup.getBar(symbol, liquidityDate);
+  if (liquidity?.estimatedAmount) return 0;
+  const amount = liquidity?.amount;
   if (!Number.isFinite(amount) || amount! <= 0) {
     return 0;
   }
@@ -454,6 +458,7 @@ function executeRebalance({
   execution,
   maximumPositions,
   maximumInvestedWeight,
+  risk,
   replacementSymbol,
   haltedAtOpen
 }: {
@@ -467,12 +472,25 @@ function executeRebalance({
   execution: ResolvedExecutionConfig;
   maximumPositions?: number;
   maximumInvestedWeight?: number;
+  risk: BaseStrategyConfig["risk"];
   replacementSymbol?: string;
   haltedAtOpen?: ReadonlySet<string>;
 }): RebalanceExecution {
   const epsilon = 1e-10;
   const previousMap = new Map(previous.map((holding) => [holding.symbol, holding]));
-  const targetMap = new Map(target.map((holding) => [holding.symbol, holding]));
+  const desired = new Map(target.map(holding => [holding.symbol, holding]));
+  // Skip the whole adjustment, never a single leg that funds another order.
+  const withinBand = execution.rebalanceBand > 0 && previousMap.size === desired.size &&
+    previous.every(h => {
+      const goal = desired.get(h.symbol);
+      return goal && goal.weight > epsilon && h.weight > epsilon &&
+        Math.abs(goal.weight - h.weight) < execution.rebalanceBand - epsilon &&
+        (h.symbol === replacementSymbol || h.weight <= (risk.maxPositionWeight ?? 1) + epsilon);
+    }) &&
+    previous.reduce((sum,h) => sum + h.weight, 0) <= 1 - (risk.minCashWeight ?? 0) + epsilon &&
+    previous.reduce((sum,h) => sum + (h.symbol === replacementSymbol ? 0 : h.weight), 0)
+      <= (maximumInvestedWeight ?? 1) + epsilon;
+  const targetMap = withinBand ? previousMap : desired;
   const nextMap = new Map(
     previous.map((holding) => [holding.symbol, { ...holding }])
   );
@@ -577,7 +595,8 @@ function executeRebalance({
   }, 0);
   const conservativeEquity = Math.max(0, 1 - (sellCosts + projectedBuyCosts) / nav);
 
-  for (const symbol of symbols) {
+  const priority = [...targetMap.keys()].sort((a,b) => Number(a === replacementSymbol) - Number(b === replacementSymbol));
+  for (const symbol of priority) {
     const previousWeight = previousMap.get(symbol)?.weight ?? 0;
     const targetHolding = targetMap.get(symbol);
     const targetWeight = targetHolding?.weight ?? 0;
@@ -632,9 +651,11 @@ function executeRebalance({
       sum + (holding.symbol === replacementSymbol ? 0 : holding.weight), 0);
     const allocationCapacity = symbol === replacementSymbol ? Number.POSITIVE_INFINITY
       : Math.max(0, (maximumInvestedWeight ?? 1) * conservativeEquity - currentInvestedWeight);
-    const allocationFilled = Math.min(liquidityFilled, allocationCapacity);
+    const positionCap = symbol === replacementSymbol || risk.maxPositionWeight == null
+      ? Infinity : Math.max(0, risk.maxPositionWeight * conservativeEquity - previousWeight);
+    const allocationFilled = Math.min(liquidityFilled, allocationCapacity, positionCap);
     if (allocationFilled < liquidityFilled - epsilon) allocationLimits += 1;
-    const budget = availableCash * nav;
+    const budget = Math.max(0, availableCash - Math.max(0, risk.minCashWeight ?? 0)) * nav;
     const cashCap = Math.max(0, Math.min(
       budget / (1 + feeRate + slippageRate),
       (budget - execution.minimumCommission) / (1 + slippageRate)
@@ -668,6 +689,9 @@ function executeRebalance({
   const costRate = (commissionAmount + slippageAmount) / nav;
   const postCostRatio = Math.max(1e-10, 1 - costRate);
   const warnings: string[] = [];
+  if (availableCash / postCostRatio + epsilon < (risk.minCashWeight ?? 0) ||
+      holdings.some(h => h.symbol !== replacementSymbol && h.weight / postCostRatio > (risk.maxPositionWeight ?? 1) + epsilon))
+    warnings.push(`${tradeDate} 成交后现金或单票仓位越界，受费用或成交限制。`);
   if (openingHaltBlocks > 0) {
     warnings.push(`${tradeDate} 有 ${openingHaltBlocks} 笔交易因计划开盘时停牌，未成交。`);
   }
@@ -712,7 +736,7 @@ function drawdownAt(equity: number, peak: number): number {
   return peak === 0 ? 0 : Math.max(0, (peak - equity) / peak);
 }
 
-function calculateMetrics(
+export function calculateMetrics(
   curve: EquityPoint[],
   rebalances: RebalanceEvent[],
   benchmarkCurve?: EquityPoint[]
@@ -733,7 +757,7 @@ function calculateMetrics(
 
   const finalEquity = curve.at(-1)!.equity;
   const totalReturn = finalEquity - 1;
-  const years = Math.max(1 / 252, curve.length / 252);
+  const years = Math.max(1 / 252, (curve.length - 1) / 252);
   const annualizedReturn = finalEquity > 0 ? finalEquity ** (1 / years) - 1 : -1;
   const returns = curve.map((point) => point.dailyReturn).slice(1);
   const annualizedVolatility = standardDeviation(returns) * Math.sqrt(252);
@@ -770,7 +794,7 @@ function calculateMetrics(
     annualizedReturn,
     annualizedVolatility,
     maxDrawdown: maxCurveDrawdown,
-    sharpe: safeDivide(annualizedReturn, annualizedVolatility),
+    sharpe: safeDivide(mean(returns) * 252, annualizedVolatility),
     calmar: safeDivide(annualizedReturn, maxCurveDrawdown),
     winRate: activeDays === 0 ? 0 : positiveDays / activeDays,
     rebalanceCount: rebalances.length,
@@ -917,16 +941,18 @@ function attachBenchmark(curve: EquityPoint[], benchmark: BenchmarkResult): Equi
   });
 }
 
-function warmupLength(config: BaseStrategyConfig): number {
+export function warmupLength(config: BaseStrategyConfig): number {
   if (config.portfolio.weighting === "symbol") return 0;
-  const factorWindows = config.factors
+  const factorWindows = config.factors.filter(f => f.enabled && f.weight > 0)
     .map((factor) => factor.params?.window)
     .filter((value): value is number => typeof value === "number");
   const filterWindows = config.filters
     .map((filter) => filter.params?.window)
     .filter((value): value is number => typeof value === "number");
 
-  return Math.max(30, ...(config.rotationRules?.enabled ? [config.rotationRules.window] : factorWindows), ...filterWindows) + 2;
+  const pool = config.universeSelection;
+  const poolWindow = pool?.mode === "dynamic" ? Math.max(pool.minimumHistoryDays, pool.liquidityLookbackDays, pool.coverageLookbackDays) : 0;
+  return Math.max(30, poolWindow, ...(config.rotationRules?.enabled ? [config.rotationRules.window] : factorWindows), ...filterWindows) + 2;
 }
 
 function resolveBacktestRange(allDates: string[], config: BaseStrategyConfig): BacktestRange {
@@ -956,7 +982,8 @@ function resolveBacktestRange(allDates: string[], config: BaseStrategyConfig): B
     };
   }
 
-  const warmupIndex = Math.min(warmupLength(config), Math.max(0, dates.length - 2));
+  const warmupIndex = warmupLength(config);
+  if (warmupIndex >= dates.length) return { dates: [], startIndex: 0, warnings: ["历史不足，无法完成因子预热。"] };
   let startIndex = warmupIndex;
 
   if (config.backtestStartDate) {
@@ -1024,11 +1051,30 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
   })), input.config), input.config, profileBySymbol);
   const maximumPositions = bySymbol ? symbols.length : Math.max(0, Math.floor(input.config.portfolio.topN));
   const range = resolveBacktestRange(uniqueSortedDates(input.bars), input.config);
-  const { dates, startIndex } = range;
+  const { dates } = range;
+  let startIndex = range.startIndex;
+  const dynamic = input.config.universeSelection?.mode === "dynamic";
+  const priceWindow = warmupLength({ ...input.config, universeSelection: undefined });
+  const rotationDates = (index: number) => input.config.rotationRules?.enabled
+    ? dates.slice(Math.max(0, index - input.config.rotationRules.window), index + 1) : undefined;
+  const firstPool = input.universeSnapshots?.[0]?.date;
+  if (dynamic && firstPool && dates.length && firstPool > dates[startIndex]) {
+    startIndex = dates.findIndex(d => d >= firstPool);
+    if (startIndex < 0) return emptyBacktestResult(["当前区间没有成员快照。"]);
+    // No portfolio existed before the first snapshot. Warm up price factors after any prior break.
+    for (const b of input.bars) if (b.unsafeTransition && b.date <= firstPool)
+      startIndex = Math.max(startIndex, dates.indexOf(b.date) + priceWindow + 1);
+    range.warnings.push("动态池从已有成员快照及连续价格窗口重新起算；名单可知时点未经核验，仅供研究。");
+  }
 
   if (dates.length === 0 || startIndex >= dates.length) {
     return emptyBacktestResult(range.warnings);
   }
+  const dependencies = new Set([...symbols, input.config.benchmarkSymbol ?? defaultBenchmarkSymbol, input.config.risk.cashReplacementSymbol]);
+  const invalid = input.bars.find(b => b.unsafeTransition && b.date <= dates.at(-1)! &&
+    b.date >= dates[Math.max(0, startIndex - priceWindow)] &&
+    (dependencies.has(b.symbol) || input.config.universeSelection?.mode === "dynamic"));
+  if (invalid) return emptyBacktestResult([`${invalid.symbol} ${invalid.date} 价格断点未核实，本区间已隔离。`]);
   const absentInRange = bySymbol ? symbols.filter(symbol => !(barsBySymbol.get(symbol) ?? []).some(
     bar => bar.date >= dates[startIndex] && bar.date <= dates.at(-1)!
   )) : [];
@@ -1155,6 +1201,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
           execution,
           maximumPositions,
           maximumInvestedWeight,
+          risk: input.config.risk,
           replacementSymbol: input.config.risk.cashReplacementSymbol,
           haltedAtOpen
         });
@@ -1220,6 +1267,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
             execution,
             maximumPositions,
             maximumInvestedWeight,
+            risk: input.config.risk,
             replacementSymbol: input.config.risk.cashReplacementSymbol
           });
           warnings.push(...trade.warnings);
@@ -1256,7 +1304,7 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
     });
 
     if (shouldRebalance(dates, index, input.config.rebalance,
-      (bySymbol || !input.config.rotationRules?.enabled) ? holdings.length > 0 : index !== startIndex, startIndex)) {
+      index !== startIndex, startIndex)) {
       const selectedUniverse = universeAt(date);
       if (holdings.some(holding => !marketLookup.getBar(holding.symbol, date))) {
         warnings.push(`${date} 持仓缺少有效行情；跳过本次模拟调仓，不自动清仓。`);
@@ -1267,14 +1315,19 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
         warnings.push(`${date} 固定配比缺少有效行情（${missingStatic.join("、")}）；跳过整组调仓。`);
         continue;
       }
-      const evaluation = bySymbol ? { rows: [], warnings: [] } : evaluateUniverse({
+      const evaluation = bySymbol ? { rows: [], warnings: [], incomplete: false } : evaluateUniverse({
         barsBySymbol,
         profiles: input.profiles,
+        rotationDates: rotationDates(index),
         config: { ...input.config, universe: selectedUniverse.symbols },
         date
       });
       warnings.push(...evaluation.warnings);
 
+      if (evaluation.incomplete && (input.config.rotationRules?.enabled || !evaluation.rows.length)) {
+        warnings.push(`${date} 排名数据不完整，不将缺数解释为清仓。`);
+        continue;
+      }
       const nextHoldings = bySymbol ? staticHoldings() : holdingsFromRows(evaluation.rows, input.config, input.profiles, holdings);
       const tradeDate = dates[index + 1];
       if (tradeDate) {
@@ -1293,23 +1346,25 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
 
   const latestDate = dates.at(-1) ?? "";
   const latestUniverse = universeAt(latestDate);
-  const latestEvaluation = bySymbol ? { rows: [], warnings: [] } : evaluateUniverse({
+  const latestEvaluation = bySymbol ? { rows: [], warnings: [], incomplete: false } : evaluateUniverse({
     barsBySymbol,
     profiles: input.profiles,
+    rotationDates: rotationDates(dates.length - 1),
     config: { ...input.config, universe: latestUniverse.symbols },
     date: latestDate
   });
   warnings.push(...latestEvaluation.warnings);
 
-  const latestRebalance = rebalances.at(-1);
+  const stale = holdings.filter(h => !marketLookup.getBar(h.symbol, latestDate));
+  if (stale.length) warnings.push("持仓末日缺价，净值不可验证：" + stale.map(h => h.symbol).join("、"));
   const latestIsRebalance = isLatestScheduled(dates, input.config.rebalance, startIndex, input.nextTradingDate);
   const latestHoldings = bySymbol ? staticHoldings() : input.config.rotationRules?.enabled
-    ? latestIsRebalance
+    ? latestIsRebalance && !latestEvaluation.incomplete && !stale.length
       ? holdingsFromRows(latestEvaluation.rows, input.config, input.profiles, holdings)
       : holdings
     : latestEvaluation.rows.length > 0
       ? holdingsFromRows(latestEvaluation.rows, input.config, input.profiles)
-      : latestRebalance?.holdings ?? holdings;
+      : latestEvaluation.incomplete || !latestIsRebalance ? holdings : holdingsFromRows([], input.config, input.profiles);
   const benchmark = useDynamicBenchmark
     ? buildDynamicUniverseBenchmark(
         closeLookup,
@@ -1330,6 +1385,8 @@ function runBaseBacktest(input: RunBacktestInput & { config: BaseStrategyConfig 
     latestSignal: {
       date: latestDate,
       scheduled: latestIsRebalance,
+      decision: stale.length || latestEvaluation.incomplete ? "DATA_INVALID" : !latestIsRebalance
+        ? "NOT_SCHEDULED" : !bySymbol && !latestEvaluation.rows.length ? "VALID_NO_CANDIDATE" : "TARGET",
       simulatedHoldings: holdings,
       holdings: latestHoldings,
       rankings: latestEvaluation.rows,
@@ -1371,7 +1428,7 @@ function aggregateHoldings(
   const holdings = new Map<string, Holding>();
 
   for (const child of childResults) {
-    for (const holding of child.result.latestSignal.holdings) {
+    for (const holding of child.result.latestSignal.simulatedHoldings ?? []) {
       const current = holdings.get(holding.symbol) ?? {
         symbol: holding.symbol,
         name: holding.name,
@@ -1392,18 +1449,21 @@ function aggregateHoldings(
 function compositeRebalances(
   childResults: Array<{ weight: number; result: BacktestResult }>,
   costBps: number,
-  slippageBps: number
+  slippageBps: number,
+  weightsBefore: Map<string, number[]>
 ): RebalanceEvent[] {
   const rebalancesByDate = new Map<
     string,
     { turnover: number; signalDate?: string }
   >();
 
-  for (const child of childResults) {
+  for (const [i, child] of childResults.entries()) {
     for (const event of child.result.rebalances) {
+      const weights = weightsBefore.get(event.date);
+      if (!weights) continue;
       const current = rebalancesByDate.get(event.date) ?? { turnover: 0 };
       rebalancesByDate.set(event.date, {
-        turnover: current.turnover + child.weight * event.turnover,
+        turnover: current.turnover + weights[i] * event.turnover,
         signalDate:
           event.signalDate && (!current.signalDate || event.signalDate > current.signalDate)
             ? event.signalDate
@@ -1430,6 +1490,10 @@ function compositeRebalances(
 
 function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrategyConfig }): BacktestResult {
   const components = normalizeComponents(input.config, input.strategyBook ?? []);
+  if (components.length !== input.config.components.length ||
+      new Set(components.map(c => c.strategyId)).size !== components.length ||
+      components.some(c => c.strategy.kind !== "base" || !Number.isFinite(c.weight)))
+    return emptyBacktestResult(["组合含无效、重复或嵌套子策略。"]);
   const warnings: string[] = [];
 
   if (components.length === 0) {
@@ -1473,11 +1537,6 @@ function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrat
     return { weight: component.normalizedWeight, strategy: component.strategy, result };
   });
   const execution = defaultExecution(input.config);
-  const rebalances = compositeRebalances(
-    childResults,
-    input.config.transactionCostBps,
-    execution.slippageBps
-  );
   const commonDates = childResults
     .map(child => new Set(child.result.equityCurve.map(point => point.date)))
     .reduce<string[]>((dates, set, index) => index === 0 ? [...set] : dates.filter(date => set.has(date)), [])
@@ -1487,6 +1546,14 @@ function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrat
     curve: new Map(child.result.equityCurve.map(point => [point.date, point.equity]))
   }));
   const firstDate = commonDates[0];
+  if (!firstDate) return emptyBacktestResult([...warnings, "子策略没有共同可用区间。"]);
+  const drift = (date: string) => {
+    const values = curves.map(c => c.weight * c.curve.get(date)! / c.curve.get(firstDate)!);
+    const total = values.reduce((s,n) => s+n,0);
+    return values.map(n => n / total);
+  };
+  const weightsBefore = new Map(commonDates.slice(1).map((d,i) => [d,drift(commonDates[i])]));
+  const rebalances = compositeRebalances(childResults, input.config.transactionCostBps, execution.slippageBps, weightsBefore);
   let previousEquity = 1;
   let peak = 1;
   const equityCurve: EquityPoint[] = commonDates.map(date => {
@@ -1500,7 +1567,8 @@ function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrat
   });
   warnings.push("组合为独立子策略账本的研究汇总；组合费率仅在子账本扣除一次，无共享账户成交、成交率或可执行委托。");
 
-  const latestHoldings = aggregateHoldings(childResults);
+  const finalWeights = drift(commonDates.at(-1)!);
+  const latestHoldings = aggregateHoldings(childResults.map((c,i) => ({ ...c, weight: finalWeights[i] })));
   const rankings = latestHoldings.map((holding, index) => ({
     symbol: holding.symbol,
     name: holding.name,
@@ -1519,8 +1587,8 @@ function runCompositeBacktest(input: RunBacktestInput & { config: CompositeStrat
     )
   ];
   const benchmarkBuild = buildBenchmark(
-    groupBarsBySymbol(input.bars),
-    createCloseLookup(input.bars),
+    groupBarsBySymbol(input.bars.filter(isTradedBar)),
+    createCloseLookup(input.bars.filter(isTradedBar)),
     input.profiles,
     benchmarkUniverse.length > 0
       ? benchmarkUniverse

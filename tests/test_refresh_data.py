@@ -36,6 +36,20 @@ class RefreshSafeguards(unittest.TestCase):
         self.quiet.start()
         self.addCleanup(self.quiet.stop)
 
+    def test_missing_middle_trade_rejects_even_fresh_provider(self):
+        old = [bar(day=d) for d in ["2026-10-12", "2026-10-13", "2026-10-14"]]
+        incomplete = [old[0], old[-1], bar()]
+        used = {}
+        with patch.object(refresh, "fetch_symbol", return_value=incomplete), \
+                patch.object(refresh, "fetch_symbol_from_eastmoney", return_value=old+[bar()]):
+            refresh.fetch_symbol_with_retry("510300", "20261012", "20261027", "qfq", 0, 0,
+                                            minimum_start=old[0].date, reference_bars=old, providers_used=used)
+        self.assertEqual(used["510300"], "eastmoney")
+
+    def test_conflicting_same_day_bars_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "conflicting duplicate"):
+            refresh.validate_fetched_bars([bar(), bar(price=98)], "510300", "20261012", "20261027")
+
     def test_discovery_failure_retries_then_keeps_cached_mother_pool(self):
         args = SimpleNamespace(symbols=["510300"], discover=True, retries=1, retry_sleep=0, discover_limit=60)
         with patch.object(refresh, "discover_etfs", side_effect=RuntimeError("502")) as discover:
@@ -231,6 +245,7 @@ class RefreshSafeguards(unittest.TestCase):
             fetch.assert_called_once()
             payload = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(payload["latestDate"], "2027-01-04")
+            self.assertEqual(payload["tradingDates"], ["2026-12-30", "2026-12-31", "2027-01-04"])
             self.assertEqual(payload["nextTradingDate"], "2027-01-05")
             self.assertEqual(payload["succeededSymbols"], ["510300"])
             self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "success")

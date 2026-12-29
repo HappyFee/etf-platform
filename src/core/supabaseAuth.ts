@@ -27,12 +27,14 @@ export interface SupabaseUserLike {
 }
 
 interface WorkspaceRow {
+  revision: number;
   strategies: unknown;
   active_strategy_id: unknown;
 }
 
-interface WorkspaceUpsertRow {
-  user_id: string;
+interface SaveArgs {
+  owner_id: string;
+  expected_revision: number;
   strategies: {
     version: 2;
     strategies: StrategyConfig[];
@@ -57,9 +59,7 @@ export interface SupabaseWorkspaceLoadClient {
 }
 
 export interface SupabaseWorkspaceSaveClient {
-  from(table: string): {
-    upsert(row: WorkspaceUpsertRow): Promise<{ error: unknown }>;
-  };
+  rpc(name: string, args: SaveArgs): PromiseLike<QueryResult<number>>;
 }
 
 export function resolveSupabaseConfig(env: SupabaseEnv): SupabaseLoginConfig {
@@ -108,12 +108,15 @@ export function accountFromSupabaseUser(user: SupabaseUserLike): AccountProfile 
 }
 
 function isStrategyList(value: unknown): value is StrategyConfig[] {
-  return Array.isArray(value) && value.every((item) => {
+  return Array.isArray(value) && value.length > 0 && new Set(value.map(s => s?.id)).size === value.length && value.every((item) => {
     const strategy = item as Partial<StrategyConfig>;
     return (
       typeof strategy?.id === "string" &&
       typeof strategy.name === "string" &&
-      (strategy.kind === "base" || strategy.kind === "composite")
+      strategy.id.trim() && strategy.risk &&
+      ((strategy.kind === "base" && strategy.portfolio && strategy.rebalance &&
+        Array.isArray(strategy.universe) && Array.isArray(strategy.factors) && Array.isArray(strategy.filters)) ||
+        (strategy.kind === "composite" && Array.isArray(strategy.components)))
     );
   });
 }
@@ -135,13 +138,13 @@ function workspacePayload(value: unknown): {
     strategies?: unknown;
     snapshots?: unknown;
   };
-  if (payload.version !== 2 || !isStrategyList(payload.strategies)) {
+  if (payload.version !== 2 || !isStrategyList(payload.strategies) || !isBacktestSnapshotList(payload.snapshots)) {
     return null;
   }
 
   return {
     strategies: payload.strategies,
-    snapshots: isBacktestSnapshotList(payload.snapshots) ? payload.snapshots : []
+    snapshots: payload.snapshots
   };
 }
 
@@ -163,10 +166,10 @@ function toError(error: unknown): Error {
 export async function loadSupabaseWorkspace(
   client: SupabaseWorkspaceLoadClient,
   userId: string
-): Promise<AccountWorkspace | null> {
+): Promise<(AccountWorkspace & { revision: number }) | null> {
   const { data, error } = await client
     .from(workspaceTable)
-    .select("strategies, active_strategy_id")
+    .select("strategies, active_strategy_id, revision")
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -174,9 +177,10 @@ export async function loadSupabaseWorkspace(
     throw toError(error);
   }
 
-  const payload = data ? workspacePayload(data.strategies) : null;
-  if (!data || !payload) {
-    return null;
+  if (!data) return null;
+  const payload = workspacePayload(data.strategies);
+  if (!payload || !Number.isSafeInteger(data.revision) || data.revision < 1) {
+    throw new Error("云工作区结构异常，已禁止自动写回");
   }
 
   const activeStrategyId =
@@ -185,11 +189,8 @@ export async function loadSupabaseWorkspace(
       ? data.active_strategy_id
       : payload.strategies[0]?.id;
 
-  if (!activeStrategyId) {
-    return null;
-  }
-
   return {
+    revision: data.revision,
     strategies: payload.strategies,
     activeStrategyId,
     snapshots: payload.snapshots
@@ -199,10 +200,12 @@ export async function loadSupabaseWorkspace(
 export async function saveSupabaseWorkspace(
   client: SupabaseWorkspaceSaveClient,
   userId: string,
-  workspace: AccountWorkspace
-): Promise<void> {
-  const { error } = await client.from(workspaceTable).upsert({
-    user_id: userId,
+  workspace: AccountWorkspace,
+  expectedRevision: number
+): Promise<number> {
+  const { error, data } = await client.rpc("save_workspace", {
+    owner_id: userId,
+    expected_revision: expectedRevision,
     strategies: {
       version: 2,
       strategies: workspace.strategies,
@@ -214,4 +217,6 @@ export async function saveSupabaseWorkspace(
   if (error) {
     throw toError(error);
   }
+  if (data !== expectedRevision + 1) throw new Error("版本冲突，云端未覆盖");
+  return data;
 }

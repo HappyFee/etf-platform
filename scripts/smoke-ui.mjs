@@ -52,8 +52,11 @@ async function runSmoke() {
 
   try {
     browser = await launchBrowser();
-    const page = await browser.newPage({ viewport: { width: 1365, height: 900 } });
+    const offline = process.env.ETF_OFFLINE_VERIFY === "1";
+    const page = await browser.newPage({ serviceWorkers: offline ? "block" : "allow", viewport: { width: 1365, height: 900 } });
 
+    if (offline) await page.route("**/*", route =>
+      new URL(route.request().url()).origin === baseUrl ? route.continue() : route.abort());
     await page.goto(new URL(smokePath, baseUrl).toString(), { waitUntil: "networkidle" });
     await page.locator(".workspace").waitFor();
     await page.locator(".chart-panel svg").first().waitFor();
@@ -110,12 +113,14 @@ async function runSmoke() {
     await page.locator('[data-testid="minimum-commission-input"]').waitFor();
     await page.locator('[data-testid="participation-rate-input"]').waitFor();
 
+    await page.getByTestId("rebalance-band-input").fill("1");
     await page.getByTestId("execution-price-select").selectOption("next_open");
     await page.getByRole("button", { name: "策略规则", exact: true }).click();
     await page.getByTestId("rotation-mode").selectOption("return");
     if (await page.getByTestId("rotation-window").inputValue() !== "20") {
       throw new Error("Expected default 20-trading-day return window");
     }
+    await page.getByTestId("rotation-mode").selectOption("trend");
     await page.getByTestId("buy-count").fill("2");
     await page.getByTestId("sell-match").selectOption("all");
     await page.getByTestId("rebalance-frequency").selectOption("interval");
@@ -123,7 +128,8 @@ async function runSmoke() {
     await page.getByTestId("invested-weight").fill("60");
     await page.reload({ waitUntil: "networkidle" });
     await page.locator('nav[aria-label="平台导航"] .tab-button').nth(1).click();
-    if (await page.getByTestId("buy-count").inputValue() !== "2" ||
+    if (await page.getByTestId("rotation-mode").inputValue() !== "trend" ||
+        await page.getByTestId("buy-count").inputValue() !== "2" ||
         await page.getByTestId("sell-match").inputValue() !== "all" ||
         await page.getByTestId("invested-weight").inputValue() !== "60" ||
         await page.getByTestId("rebalance-interval").inputValue() !== "5") {
@@ -149,6 +155,7 @@ async function runSmoke() {
     await page.getByRole("button", { name: "信号跟踪", exact: true }).click();
     await page.getByTestId("signal-readiness").waitFor();
     await page.getByText("观察排名（非交易指令）", { exact: true }).waitFor();
+    await page.getByText("趋势分 / R²", { exact: true }).first().waitFor();
     await page.getByRole("button", { name: "策略总览", exact: true }).click();
 
     await page.getByRole("button", { name: "保存快照" }).click();

@@ -57,7 +57,7 @@ function workspaceKey(accountId: string): string {
 }
 
 function isStrategyList(value: unknown): value is StrategyConfig[] {
-  return Array.isArray(value) && value.every((item) => {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => {
     const strategy = item as Partial<StrategyConfig>;
     return (
       typeof strategy?.id === "string" &&
@@ -72,7 +72,8 @@ export function loadAccountWorkspace(
   accountId: string
 ): AccountWorkspace {
   const fallback = defaultWorkspace();
-  const raw = storage.getItem(workspaceKey(accountId));
+  let raw: string | null;
+  try { raw = storage.getItem(workspaceKey(accountId)); } catch { raw = null; }
 
   if (!raw) {
     return fallback;
@@ -109,7 +110,8 @@ export function saveAccountWorkspace(
 }
 
 export function loadActiveAccount(storage: StorageLike): AccountProfile | null {
-  const raw = storage.getItem(activeAccountKey);
+  let raw: string | null;
+  try { raw = storage.getItem(activeAccountKey); } catch { raw = null; }
   if (!raw) {
     return null;
   }

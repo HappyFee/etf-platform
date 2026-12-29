@@ -32,14 +32,18 @@ export function RotationRulesEditor({ config, onChange }: {
   return <Section title="买卖规则">
     <div className="control-grid">
       <label>排序方式
-        <select data-testid="rotation-mode" value={config.rotationRules?.enabled ? "return" : "factor"}
-          onChange={event => update({ enabled: event.target.value === "return" })}>
+        <select data-testid="rotation-mode" value={config.rotationRules?.enabled ? rules.ranking ?? "return" : "factor"}
+          onChange={({ target: { value } }) => update({
+            enabled: value !== "factor", ranking: value === "trend" ? "trend" : "return",
+            window: value === "trend" ? Math.max(2, rules.window) : rules.window
+          })}>
           <option value="factor">多因子综合得分</option>
           <option value="return">区间涨幅排名</option>
+          <option value="trend">趋势质量（年化趋势 × R²）</option>
         </select>
       </label>
-      {config.rotationRules?.enabled && <RuleNumber label="涨幅窗口（交易日）" value={rules.window}
-        min={1} max={250} testId="rotation-window" onChange={value => update({ window: value! })} />}
+      {config.rotationRules?.enabled && <RuleNumber label="排名与涨幅窗口（交易日）" value={rules.window}
+        min={rules.ranking === "trend" ? 2 : 1} max={250} testId="rotation-window" onChange={value => update({ window: value! })} />}
     </div>
     {config.rotationRules?.enabled && <div className="rotation-rules">
       <div>

@@ -1,5 +1,4 @@
-import { tradingDays } from "./date";
-import { runBacktest } from "./backtest";
+import { calculateMetrics, runBacktest, warmupLength } from "./backtest";
 import { groupBarsBySymbol } from "./sampleData";
 import { isDynamicUniverse } from "./universeSelection";
 import type {
@@ -27,6 +26,7 @@ function isBaseStrategy(config: StrategyConfig): config is BaseStrategyConfig {
 }
 
 function amountLooksEstimated(bar: MarketBar): boolean {
+  if (bar.estimatedAmount) return true;
   if (bar.volume <= 0 || bar.close <= 0 || bar.amount <= 0) {
     return false;
   }
@@ -78,13 +78,13 @@ function symbolQuality(
 
 export function buildDataQualityReport(
   bars: MarketBar[],
-  profiles: EtfProfile[]
+  profiles: EtfProfile[],
+  calendar?: string[]
 ): DataQualityReport {
   const barsBySymbol = groupBarsBySymbol(bars);
   const allDates = bars.map((bar) => bar.date).sort();
-  const earliestDate = allDates[0] ?? "";
   const latestDate = allDates.at(-1) ?? "";
-  const fullDates = earliestDate && latestDate ? tradingDays(earliestDate, latestDate) : [];
+  const fullDates = calendar ?? [...new Set(allDates)];
   const symbols = profiles.map((profile) =>
     symbolQuality(profile, barsBySymbol.get(profile.symbol) ?? [], fullDates)
   );
@@ -109,7 +109,7 @@ export function buildDataQualityReport(
 
   return {
     latestDate,
-    earliestDate,
+    earliestDate: allDates[0] ?? "",
     symbolCount: profiles.length,
     staleSymbols,
     estimatedAmountSymbols,
@@ -132,6 +132,7 @@ function withExecutionStress(config: StrategyConfig): StrategyConfig {
   const next = cloneStrategy(config);
   next.transactionCostBps += 10;
   next.execution = {
+    ...next.execution,
     price: next.execution?.price ?? "next_close",
     slippageBps: (next.execution?.slippageBps ?? 3) + 7
   };
@@ -173,6 +174,12 @@ export function buildRobustnessReport({
   universeSnapshots?: UniverseMembershipSnapshot[];
   openingHalts?: Readonly<Record<string, readonly string[]>>;
 }): RobustnessReport {
+  if (isBaseStrategy(config) && config.portfolio.weighting !== "symbol") {
+    const dates = [...new Set(bars.map(b => b.date))].sort();
+    const anchor = dates[warmupLength(withFirstWindow(config,1.25))];
+    if (anchor && (!config.backtestStartDate || config.backtestStartDate < anchor))
+      config = {...config,backtestStartDate:anchor};
+  }
   const stressedCost = runBacktest({
     bars,
     profiles,
@@ -205,8 +212,10 @@ export function buildRobustnessReport({
 
   const negativeCases = cases.filter((item) => item.totalReturn < 0).length;
   const summary =
-    negativeCases === 0
-      ? "压力场景仍保持正收益，参数稳定性较好。"
+    !stressedCost.equityCurve.length || cases.some(item => item.totalReturn === 0)
+      ? "压力场景无有效收益或样本不足，不能判断稳定性。"
+      : negativeCases === 0
+      ? "本组压力场景收益为正，不代表样本外有效。"
       : `${negativeCases}/${cases.length} 个压力场景为负收益，建议降低参数依赖或扩大样本外验证。`;
 
   return { cases, summary };
@@ -287,15 +296,13 @@ function causalityReplayCheck({
       strategyBook,
       universeSnapshots, openingHalts
     });
-    const expected = event.rankings
-      .slice(0, 10)
-      .map((row) => row.symbol)
-      .join(",");
-    const actual = replay.latestSignal.rankings
-      .slice(0, 10)
-      .map((row) => row.symbol)
-      .join(",");
-    if (expected !== actual) {
+    const fillReplay = runBacktest({
+      bars:bars.filter(b=>b.date<=event.date), profiles, strategyBook, universeSnapshots, openingHalts,
+      config:{ ...config, backtestEndDate:event.date }
+    });
+    const fill = fillReplay.rebalances.find(r=>r.date===event.date);
+    if (JSON.stringify(event.rankings) !== JSON.stringify(replay.latestSignal.rankings) ||
+        JSON.stringify(fill) !== JSON.stringify(event)) {
       mismatches += 1;
     }
   }
@@ -305,7 +312,7 @@ function causalityReplayCheck({
     status: mismatches === 0 ? "pass" : "warn",
     detail:
       mismatches === 0
-        ? `抽样 ${samples.length} 个信号，截断未来数据后排名保持一致`
+        ? `抽样 ${samples.length} 个信号，截断后全排名、分数与成交记录一致`
         : `${mismatches}/${samples.length} 个抽样信号在截断未来数据后发生变化`
   };
 }
@@ -389,32 +396,18 @@ export function buildValidationReport({
   );
   const splitDate = dates[splitIndex];
   const inSampleEndDate = dates[splitIndex - 1];
-  const inSampleConfig = {
-    ...cloneStrategy(config),
-    backtestStartDate: dates[0],
-    backtestEndDate: inSampleEndDate
-  } as StrategyConfig;
-  const outOfSampleConfig = {
-    ...cloneStrategy(config),
-    backtestStartDate: splitDate,
-    backtestEndDate: dates.at(-1)
-  } as StrategyConfig;
-  const inSampleResult = runBacktest({
-    bars,
-    profiles,
-    config: inSampleConfig,
-    strategyBook,
-    universeSnapshots, openingHalts
-  });
-  const outOfSampleResult = runBacktest({
-    bars,
-    profiles,
-    config: outOfSampleConfig,
-    strategyBook,
-    universeSnapshots, openingHalts
-  });
-  const inSample = validationSegment(inSampleResult);
-  const outOfSample = validationSegment(outOfSampleResult);
+  // Slice a continuous account, preserving interval phase and yesterday's pending orders.
+  const segment = (start:string,end:string) => {
+    const points = fullResult.equityCurve.filter(p=>p.date>=start && p.date<=end);
+    if (!points.length) return undefined;
+    const prior = fullResult.equityCurve.filter(p=>p.date<start).at(-1);
+    const base = prior?.equity ?? points[0].equity;
+    const normalized = (prior ? [prior,...points] : points).map(p=>({...p,equity:p.equity/base}));
+    const rebalances = fullResult.rebalances.filter(r=>r.date>=start && r.date<=end);
+    return validationSegment({...fullResult,equityCurve:points,rebalances,metrics:calculateMetrics(normalized,rebalances)});
+  };
+  const inSample = segment(dates[0],inSampleEndDate);
+  const outOfSample = segment(splitDate,dates.at(-1)!);
 
   if (!inSample || !outOfSample) {
     return {

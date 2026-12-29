@@ -2,13 +2,20 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { preview } from "vite";
 
-const liveUrl = process.env.RESEARCH_SMOKE_URL;
+const offline = process.env.ETF_OFFLINE_VERIFY === "1";
+const liveUrl = offline ? undefined : process.env.RESEARCH_SMOKE_URL;
 const server = liveUrl ? undefined : await preview({ preview: { host: "127.0.0.1", port: 4182, strictPort: true } });
-const url = liveUrl || "http://127.0.0.1:4182/etf-platform/";
+const url = liveUrl || new URL(process.env.VITE_BASE_PATH || "/", "http://127.0.0.1:4182").href;
 const browser = await chromium.launch(process.env.SMOKE_BROWSER_EXECUTABLE ?
-  { executablePath: process.env.SMOKE_BROWSER_EXECUTABLE } : {});
+  { executablePath: process.env.SMOKE_BROWSER_EXECUTABLE } : {}).catch(()=>chromium.launch({channel:"msedge"}));
 try {
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, acceptDownloads: true });
+  const newPage = async (options={}) => {
+    const page = await browser.newPage({...options, serviceWorkers: offline ? "block" : "allow"});
+    if (offline) await page.route("**/*",route =>
+      new URL(route.request().url()).origin === new URL(url).origin ? route.continue() : route.abort());
+    return page;
+  };
+  const page = await newPage({ viewport: { width: 390, height: 844 }, acceptDownloads: true });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(url, {waitUntil:"networkidle"});
@@ -43,7 +50,7 @@ try {
   assert.equal(await page.getByText(/仅用于历史研究：共同数据截至/).count(), 0);
   await page.close();
 
-  const absent = await browser.newPage();
+  const absent = await newPage();
   await absent.route("**/research-etf-bars.generated.json", route => route.fulfill({status:404}));
   await absent.goto(url,{waitUntil:"networkidle"});
   await absent.getByRole("button",{name:"四资产动量轮动",exact:true}).click();

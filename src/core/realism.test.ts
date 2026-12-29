@@ -79,6 +79,19 @@ test("a single 10bp fee is reserved and not deducted again in the composite", ()
   expect(oneLeg.equityCurve.at(-1)?.equity).toBeCloseTo(single.equityCurve.at(-1)!.equity,8);
   expect(oneLeg.rebalances[0].fillRate).toBeUndefined();
 });
+test("a rebalance band suppresses only small same-name drift and never overrides a cap", () => {
+  const bars=dates.flatMap((d,i)=>[priceBar(s,d,i<34?1:1.01),priceBar(t,d)]);
+  const base={...config,universe:[s,t],portfolio:{...config.portfolio,topN:2}};
+  const run=(band:number,cap?:number)=>runBacktest({bars,profiles,config:{...base,
+    execution:{...config.execution,rebalanceBand:band},risk:{...config.risk,maxPositionWeight:cap}}});
+  expect(run(0).rebalances[1].orders?.length).toBeGreaterThan(0);
+  const noTrade = run(0.01);
+  expect(noTrade.rebalances[0].orders).toHaveLength(2);
+  expect(noTrade.rebalances[1].orders).toHaveLength(0);
+  expect(noTrade.rebalances[1].holdings.find(h=>h.symbol===s)?.weight).toBeCloseTo(1.01/2.01);
+  expect(run(0.01,0.5).rebalances[1].orders?.[0].side).toBe("sell");
+  expect(run(0.001).rebalances[1].orders?.length).toBeGreaterThan(0);
+});
 test("no fills in sample never looks stable", () => {
   const ds=Array.from({length:220},(_,i)=>new Date(Date.UTC(2025,0,1+i)))
     .filter(d=>d.getUTCDay()>0&&d.getUTCDay()<6).map(d=>d.toISOString().slice(0,10));
@@ -94,5 +107,7 @@ test("share sizing respects raw price tick, funded whole lots and broker sellabl
   const p = sizeSharePlan(input);
   expect(p.orders.map(o=>[o.direction,o.quantity])).toEqual([["卖",200],["买",1000]]);
   expect(p.remainingCash).toBe(0);
+  expect(p.projected.orders[1].quantity).toBe(1100);
+  expect(p.projected.remainingCash).toBe(95);
   expect(() => sizeSharePlan({...input, rows:[{...input.rows[0],rawPrice:1.0001}]})).toThrow("档位");
 });

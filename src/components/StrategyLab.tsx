@@ -122,6 +122,7 @@ function ExecutionSettingsControls({
     initialCapital: config.execution?.initialCapital ?? 100_000,
     minimumCommission:
       config.execution?.minimumCommission ?? (config.kind === "composite" ? 0 : 5),
+    rebalanceBand: config.execution?.rebalanceBand ?? 0,
     maxParticipationRate: config.execution?.maxParticipationRate ?? 0.1,
     priceLimitThreshold: config.execution?.priceLimitThreshold ?? 0.1
   };
@@ -235,6 +236,14 @@ function ExecutionSettingsControls({
           }
         />
       </label>
+      {config.kind === "base" && <label>
+        同名单免调偏差（百分点）
+        <input data-testid="rebalance-band-input" type="number" min={0} max={100} step={0.1}
+          value={Number(((execution.rebalanceBand ?? 0) * 100).toFixed(6))}
+          onChange={event => updateExecution({
+            rebalanceBand: boundedNumber(Number(event.target.value), 0, 0, 100) / 100
+          })} />
+      </label>}
       <label>
         最大成交占比（%）
         <input

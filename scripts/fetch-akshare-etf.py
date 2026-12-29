@@ -106,6 +106,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Discover a broad liquid ETF mother pool from the current market snapshot.",
     )
+    parser.add_argument("--track", nargs="*", default=[], help="Extra held, pending, benchmark and replacement symbols outside the pool")
     parser.add_argument("--discover-limit", type=int, default=60)
     parser.add_argument("--start", default="20210101")
     parser.add_argument("--end", help="Last requested date, YYYYMMDD; defaults to the latest completed session.")
@@ -230,15 +231,17 @@ def resolve_mother_pool(args: argparse.Namespace, existing: dict[str, Any]) -> t
     for attempt in range(max(1, args.retries + 1)):
         try:
             discovered = discover_etfs()
+            if sum(1 for fund in discovered if fund.amount > 0) < max(2 * args.discover_limit, len(discovered) * .8):
+                raise ValueError("incomplete or illiquid discovery response")
             symbols = select_discovered_symbols(discovered, args.discover_limit, pinned,
-                                                 existing.get("requestedSymbols", []) or [])
+                                                 existing.get("poolSymbols", existing.get("requestedSymbols", [])) or [])
             return symbols, discovered, "live"
         except Exception as exc:
             last_error = exc
             log(f"ETF discovery attempt {attempt + 1} failed: {exc}")
             if attempt < args.retries:
                 time.sleep(max(0, args.retry_sleep) * (attempt + 1))
-    cached = unique_symbols(existing.get("requestedSymbols", []) or [])
+    cached = unique_symbols(existing.get("poolSymbols", existing.get("requestedSymbols", [])) or [])
     available = {item.get("symbol") for item in existing.get("profiles", []) if isinstance(item, dict)}
     cached = [symbol for symbol in cached if ETF_CODE_PATTERN.fullmatch(symbol) and symbol in available]
     if not cached:
@@ -259,6 +262,10 @@ def validate_fetched_bars(bars: list[MarketBar], symbol: str, start: str, end: s
             raise ValueError(f"{symbol} invalid prices on {bar.date}")
         if not all(math.isfinite(value) and value >= 0 for value in [bar.volume, bar.amount]) or bar.high < bar.low:
             raise ValueError(f"{symbol} invalid liquidity or price range on {bar.date}")
+        if bar.date in selected and selected[bar.date] != bar:
+            raise ValueError(f"{symbol} conflicting duplicate on {bar.date}")
+        if bar.low > min(bar.open, bar.close) or bar.high < max(bar.open, bar.close):
+            raise ValueError(f"{symbol} inconsistent OHLC on {bar.date}")
         selected[bar.date] = bar
     result = sorted(selected.values(), key=lambda bar: bar.date)
     if not result or result[-1].date < end_iso:
@@ -551,7 +558,7 @@ def fetch_symbol(symbol: str, start: str, end: str, adjust: str) -> list[MarketB
                 high=float(record["最高"]),
                 low=float(record["最低"]),
                 close=float(record["收盘"]),
-                volume=int(record["成交量"]),
+                volume=int(record["成交量"]) * 100,
                 amount=int(record["成交额"]),
             )
         )
@@ -617,7 +624,7 @@ def fetch_symbol_from_eastmoney(symbol: str, start: str, end: str, adjust: str) 
                 close=float(fields[2]),
                 high=float(fields[3]),
                 low=float(fields[4]),
-                volume=int(float(fields[5])),
+                volume=int(float(fields[5])) * 100,
                 amount=int(float(fields[6])),
             )
         )
@@ -905,6 +912,12 @@ def fetch_symbol_with_retry(
         for provider, fetcher in providers:
             try:
                 bars = validate_fetched_bars(fetcher(), symbol, start, end)
+                if minimum_start and reference_bars:
+                    required = {b.date for b in reference_bars if minimum_start <= b.date <= bars[-1].date
+                                and b.volume > 0 and b.amount > 0}
+                    missing = required.difference(b.date for b in bars if b.volume > 0 and b.amount > 0)
+                    if missing:
+                        raise ValueError(f"lost archived trading dates: {sorted(missing)[:3]}")
                 if minimum_start and bars[0].date > minimum_start:
                     raise ValueError(f"incomplete history: starts {bars[0].date}, need {minimum_start}")
                 if providers_used is not None:
@@ -1030,6 +1043,11 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
     existing_profile_by_symbol = {profile.symbol: profile for profile in existing_profiles}
 
     requested_symbols, discovered, discovery_mode = resolve_mother_pool(args, existing_payload)
+    pool_symbols = requested_symbols
+    tracked = getattr(args, "track", []) or []
+    if any(not ETF_CODE_PATTERN.fullmatch(code) for code in tracked):
+        raise ValueError("invalid tracking symbol")
+    requested_symbols = unique_symbols([*pool_symbols, *tracked])
     report["discoveryMode"] = discovery_mode
     report["requestedSymbols"] = requested_symbols
     discovered_by_symbol = {item.symbol: item for item in discovered}
@@ -1119,11 +1137,18 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
     latest_date = max(bar.date for bar in bars)
     earliest_date = min(bar.date for bar in bars)
     # A current observation must never be recorded as if it were known in the past.
-    universe_snapshots = update_membership_snapshots(
-        membership_snapshots_from_payload(existing_payload.get("universeSnapshots")),
-        discovered_at,
-        requested_symbols,
-    )
+    universe_snapshots = membership_snapshots_from_payload(existing_payload.get("universeSnapshots"))
+    observations = list(existing_payload.get("poolObservations", []))
+    if discovery_mode == "live" and next_trading_date and next_trading_date > discovered_at:
+        universe_snapshots = update_membership_snapshots(universe_snapshots, next_trading_date, pool_symbols)
+        observations.append({"observedAt": datetime.now(timezone.utc).isoformat(),
+                             "effectiveFrom": next_trading_date, "symbols": pool_symbols})
+    providers = dict(existing_payload.get("providers", {}))
+    providers.update({s: providers_used[s] for s in refreshed_symbols if s in providers_used})
+    trading_dates = list(verified_sessions_in_range(earliest_date, latest_date))
+    missing_dates = set(trading_dates).difference(b.date for b in bars if b.volume > 0 and b.amount > 0)
+    if missing_dates and len(pool_symbols) >= 10:
+        raise ValueError(f"missing full market sessions: {sorted(missing_dates)[:5]}")
 
     ordered_profile_symbols = unique_symbols(
         [*requested_symbols, *(bar.symbol for bar in bars), *profile_by_symbol]
@@ -1140,6 +1165,11 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
         "startDate": earliest_date,
         "endDate": latest_date,
         "latestDate": latest_date,
+        "poolSymbols": pool_symbols,
+        "tradingDates": trading_dates,
+        "poolObservations": observations,
+        "volumeSharesFrom": {**existing_payload.get("volumeSharesFrom", {}),
+                             **{s: min(b.date for b in bars if b.symbol == s) for s in refreshed_symbols if full_refresh}},
         "requestedSymbols": requested_symbols,
         "succeededSymbols": succeeded_symbols,
         "failedSymbols": failed_symbols,
@@ -1147,9 +1177,9 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
         "nextTradingDate": next_trading_date,
         "discoveryMode": discovery_mode,
         "freshRatio": success_ratio,
-        "providers": providers_used,
+        "providers": providers,
         "priceAdjustment": args.adjust,
-        "estimatedAmountSymbols": [symbol for symbol, provider in providers_used.items() if provider == "yahoo"],
+        "estimatedAmountSymbols": [s for s, p in providers.items() if p == "yahoo"],
         "universeSnapshots": universe_snapshots,
         "profiles": [profile_payload(profile) for profile in profiles],
         "bars": [asdict(bar) for bar in bars],

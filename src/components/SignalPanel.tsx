@@ -14,6 +14,7 @@ export function SignalPanel({
   compact?: boolean;
 }) {
   const topRankings = result.latestSignal.rankings.slice(0, compact ? 6 : 12);
+  const trendRanking = topRankings[0]?.trendScore !== undefined;
   const displayHoldings = readiness.status === "paper" ? withCashHolding(result.latestSignal.holdings) : [];
 
   return (
@@ -67,7 +68,7 @@ export function SignalPanel({
                 <tr>
                   <th>排名</th>
                   <th>ETF</th>
-                  <th>类别</th>
+                  <th>{trendRanking ? "趋势分 / R²" : "类别"}</th>
                   <th>{topRankings.some(row => row.periodReturn !== undefined) ? "区间涨幅" : "得分"}</th>
                 </tr>
               </thead>
@@ -79,7 +80,7 @@ export function SignalPanel({
                       <strong>{row.name}</strong>
                       <small>{row.symbol}</small>
                     </td>
-                    <td>{row.category}</td>
+                    <td>{trendRanking ? <>{row.trendScore?.toFixed(3)}<small>R² {row.rSquared?.toFixed(3)}</small></> : row.category}</td>
                     <td>{row.periodReturn !== undefined ? formatPercent(row.periodReturn) : row.score.toFixed(3)}</td>
                   </tr>
                 ))}

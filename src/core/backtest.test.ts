@@ -4,6 +4,7 @@ import {
   defaultCompositeStrategy,
   defaultStrategy,
   defensiveStrategy,
+  growthStrategy,
   universeEqualWeightBenchmark
 } from "./defaultStrategy";
 import { etfProfiles, marketBars } from "./sampleData";
@@ -141,20 +142,9 @@ describe("backtest engine", () => {
         }))
       }
     });
-
-    expect(result.latestSignal.holdings).toEqual([
-      {
-        symbol: "511880",
-        name: "银华日利ETF",
-        weight: 1
-      }
-    ]);
-    expect(
-      result.rebalances.every(
-        (event) =>
-          event.holdings.length === 1 && event.holdings[0].symbol === "511880"
-      )
-    ).toBe(true);
+    expect(result.latestSignal.holdings).toEqual([]);
+    expect(result.latestSignal.decision).toBe("DATA_INVALID");
+    expect(result.rebalances).toHaveLength(0);
     expect(result.warnings.some((warning) => warning.includes("因子"))).toBe(true);
   });
 
@@ -193,7 +183,8 @@ describe("backtest engine", () => {
     expect(latestRebalance.date).not.toBe(latestDate);
     expect(latestRebalance.holdings.length).toBeGreaterThan(0);
     expect(result.latestSignal.rankings).toEqual([]);
-    expect(result.latestSignal.holdings).toEqual(latestRebalance.holdings);
+    expect(result.latestSignal.holdings).toEqual(result.latestSignal.simulatedHoldings);
+    expect(result.latestSignal.scheduled).toBe(false);
   });
 
   test("records transaction costs in the rebalance day's daily return", () => {
@@ -411,7 +402,7 @@ describe("backtest engine", () => {
       ...baseComposite,
       transactionCostBps: 1000
     };
-    const strategyBook = [defaultStrategy, defensiveStrategy, baseComposite];
+    const strategyBook = [defaultStrategy, defensiveStrategy, growthStrategy, baseComposite];
 
     const noCostResult = runBacktest({
       bars: marketBars,
@@ -423,7 +414,7 @@ describe("backtest engine", () => {
       bars: marketBars,
       profiles: etfProfiles,
       config: costlyComposite,
-      strategyBook: [defaultStrategy, defensiveStrategy, costlyComposite]
+      strategyBook: [defaultStrategy, defensiveStrategy, growthStrategy, costlyComposite]
     });
 
     expect(costlyResult.rebalances.length).toBeGreaterThan(0);
@@ -484,10 +475,10 @@ describe("backtest engine", () => {
       true
     );
     expect(result.latestSignal.holdings.find((holding) => holding.symbol === "511880")?.weight)
-      .toBeCloseTo(0.1, 6);
+      .toBeUndefined();
     expect(
       result.latestSignal.holdings.reduce((total, holding) => total + holding.weight, 0)
-    ).toBeCloseTo(1, 6);
+    ).toBeCloseTo(0.9, 6);
   });
 
   test("allocates idle cash weight to a configured replacement ETF", () => {
@@ -496,9 +487,10 @@ describe("backtest engine", () => {
       profiles: etfProfiles,
       config: {
         ...defaultStrategy,
+        portfolio: { ...defaultStrategy.portfolio, investedWeight: 0.65 },
         risk: {
           ...defaultStrategy.risk,
-          minCashWeight: 0.25,
+          minCashWeight: 0.1,
           cashReplacementSymbol: "511880"
         }
       }
@@ -512,7 +504,7 @@ describe("backtest engine", () => {
     expect(replacement?.weight).toBeCloseTo(0.25, 6);
     expect(
       result.latestSignal.holdings.reduce((total, holding) => total + holding.weight, 0)
-    ).toBeCloseTo(1, 6);
+    ).toBeCloseTo(0.9, 6);
   });
 
   test("leaves idle cash uninvested when no replacement ETF is configured", () => {
@@ -572,7 +564,7 @@ describe("backtest engine", () => {
       bars: marketBars,
       profiles: etfProfiles,
       config: defaultCompositeStrategy,
-      strategyBook: [defaultStrategy, defensiveStrategy, defaultCompositeStrategy]
+      strategyBook: [defaultStrategy, defensiveStrategy, growthStrategy, defaultCompositeStrategy]
     });
 
     expect(compositeResult.equityCurve.length).toBeGreaterThan(250);
@@ -604,7 +596,7 @@ describe("backtest engine", () => {
       bars: marketBars,
       profiles: etfProfiles,
       config: defaultCompositeStrategy,
-      strategyBook: [rangedChild, defensiveStrategy, defaultCompositeStrategy]
+      strategyBook: [rangedChild, defensiveStrategy, growthStrategy, defaultCompositeStrategy]
     });
     const rangedComposite = runBacktest({
       bars: marketBars,
@@ -614,7 +606,7 @@ describe("backtest engine", () => {
         backtestStartDate: dates[Math.floor(dates.length * 0.65)],
         backtestEndDate: childEndDate
       },
-      strategyBook: [rangedChild, defensiveStrategy, defaultCompositeStrategy]
+      strategyBook: [rangedChild, defensiveStrategy, growthStrategy, defaultCompositeStrategy]
     });
 
     expect(fullComposite.latestSignal.date).toBe(marketBars.at(-1)!.date);

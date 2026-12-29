@@ -25,13 +25,9 @@ export function monthKey(date: string): string {
 }
 
 export function weekKey(date: string): string {
-  const parsed = new Date(`${date}T00:00:00Z`);
-  const firstDay = new Date(Date.UTC(parsed.getUTCFullYear(), 0, 1));
-  const diffDays = Math.floor(
-    (parsed.getTime() - firstDay.getTime()) / (24 * 60 * 60 * 1000)
-  );
-  const week = Math.floor((diffDays + firstDay.getUTCDay()) / 7);
-  return `${parsed.getUTCFullYear()}-${String(week).padStart(2, "0")}`;
+  const monday = new Date(date + "T00:00:00Z");
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  return monday.toISOString().slice(0, 10);
 }
 
 function dayOfWeek(date: string): number {

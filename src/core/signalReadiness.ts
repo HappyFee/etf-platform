@@ -52,7 +52,8 @@ export function signalReadiness(
     return blocked("策略候选池不可核对。");
   const missing = [...required].filter(symbol => !valid.has(symbol) || !declared.has(symbol)).sort();
   if (missing.length) return blocked("候选或持仓缺少当日有效行情，排名可能受影响。", missing);
-  if (signal.rankings.length === 0)
+  if (signal.decision === "DATA_INVALID") return blocked("排名或持仓数据不完整。");
+  if (signal.rankings.length === 0 && signal.decision !== "VALID_NO_CANDIDATE")
     return blocked("没有通过验证的排名，不能把缺数据或无候选解释成清仓。");
   return result("paper", "待执行模拟计划", "只展示目标权重，未接券商持仓、盘口及不复权可成交价格。", [], window);
 }

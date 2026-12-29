@@ -7,6 +7,8 @@ import type {
 } from "./types";
 
 export interface MarketDataset {
+  digest?: string;
+  tradingDates?: string[];
   source: string;
   generatedAt: string;
   latestDate?: string;
@@ -23,6 +25,8 @@ export interface MarketDataset {
 }
 
 interface GeneratedPayload {
+  tradingDates?: unknown;
+  estimatedAmountSymbols?: unknown;
   source?: unknown;
   generatedAt?: unknown;
   latestDate?: unknown;
@@ -129,6 +133,27 @@ function membershipSnapshots(value: unknown): UniverseMembershipSnapshot[] | und
     : undefined;
 }
 
+let lastVerified: MarketDataset | undefined;
+export async function loadPublishedDataset(fetcher: typeof fetch, base: string) {
+  try {
+    const response = await fetcher(base + "data/manifest.json", { cache: "no-cache" });
+    if (!response.ok) return null;
+    const manifest = await response.json();
+    const digest = manifest.sha256;
+    if (manifest.schema !== 1 || !/^[a-f0-9]{64}$/.test(digest) || manifest.priceAdjustment !== "qfq") return null;
+    if (lastVerified?.digest === digest) return lastVerified;
+    const data = await fetcher(base + "data/" + digest + ".json");
+    if (!data.ok) return null;
+    const bytes = await data.arrayBuffer();
+    const actual = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+      n => n.toString(16).padStart(2, "0")).join("");
+    if (actual !== digest) return null;
+    const parsed = await loadGeneratedDataset(async () => new Response(bytes));
+    if (!parsed || parsed.latestDate !== manifest.latestDate || parsed.generatedAt !== manifest.generatedAt) return null;
+    return lastVerified = { ...parsed, digest };
+  } catch { return null; }
+}
+
 export async function loadGeneratedDataset(
   fetcher: typeof fetch = fetch,
   url = generatedDatasetUrl()
@@ -154,6 +179,22 @@ export async function loadGeneratedDataset(
       return null;
     }
 
+    const estimated = new Set(stringArray(payload.estimatedAmountSymbols));
+    const previous = new Map<string, MarketBar>();
+    const tradingDates = stringArray(payload.tradingDates);
+    const seenDates = new Set<string>();
+    for (const bar of parsedBars.sort((a,b) => a.date.localeCompare(b.date))) {
+      const prior = previous.get(bar.symbol);
+      if (prior?.date === bar.date) return null;
+      if (estimated.has(bar.symbol)) bar.estimatedAmount = true;
+      // Quarantine breaks; never infer a split ratio or silently repair history.
+      if (prior && Math.abs(bar.close / prior.close - 1) > 0.30) bar.unsafeTransition = true;
+      if (isTradedBar(bar)) {
+        previous.set(bar.symbol, bar);
+        seenDates.add(bar.date);
+      }
+    }
+    if (tradingDates?.some((d,i) => !seenDates.has(d) || (i > 0 && d <= tradingDates[i-1]))) return null;
     const latestDate = typeof payload.latestDate === "string" ? payload.latestDate : undefined;
     const requestedSymbols = stringArray(payload.requestedSymbols);
     const reportedSucceeded = stringArray(payload.succeededSymbols);
@@ -175,6 +216,7 @@ export async function loadGeneratedDataset(
       discoveryMode: typeof payload.discoveryMode === "string" ? payload.discoveryMode : undefined,
       providers: stringRecord(payload.providers),
       requestedSymbols,
+      tradingDates,
       succeededSymbols,
       failedSymbols,
       universeSnapshots: membershipSnapshots(payload.universeSnapshots),

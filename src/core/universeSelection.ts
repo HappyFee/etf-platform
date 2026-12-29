@@ -206,7 +206,7 @@ export function selectDynamicUniverse({
 
     const medianAmount = median(
       history
-        .filter((bar) => liquidityDates.has(bar.date) && bar.amount > 0)
+        .filter((bar) => liquidityDates.has(bar.date) && !bar.estimatedAmount && bar.amount > 0)
         .map((bar) => bar.amount)
     );
     if (medianAmount < config.minimumMedianAmount) {

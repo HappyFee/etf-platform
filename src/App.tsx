@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BarChart3,
+  BookOpenCheck,
   BellRing,
   ChevronDown,
   Database,
@@ -16,6 +17,8 @@ import {
   BacktestArchive,
   type BacktestExportFormat
 } from "./components/BacktestArchive";
+import { Pilot } from "./components/Pilot";
+import { defaultRotationRules } from "./core/rotation";
 import { Dashboard } from "./components/Dashboard";
 import { FactorLibrary } from "./components/FactorLibrary";
 import { SignalPanel } from "./components/SignalPanel";
@@ -36,10 +39,9 @@ import {
   serializeSnapshotJson,
   snapshotFileStem
 } from "./core/backtestArchive";
-import { loadGeneratedDataset, loadResearchDataset, sampleDataset, type ResearchDataset } from "./core/dataSource";
+import { loadPublishedDataset, loadGeneratedDataset, loadResearchDataset, sampleDataset, type ResearchDataset } from "./core/dataSource";
 import { researchPresets, usesResearchSymbols } from "./core/researchStrategies";
 import {
-  clearActiveAccount,
   loadAccountWorkspace,
   loadActiveAccount,
   saveAccountWorkspace,
@@ -71,7 +73,7 @@ import type {
   StrategyConfig
 } from "./core/types";
 
-type TabKey = "overview" | "lab" | "factors" | "signals";
+type TabKey = "overview" | "lab" | "factors" | "signals" | "pilot";
 type DataLoadStatus = "loading" | "loaded" | "failed";
 type SupabaseStatus = "idle" | "sending" | "sent" | "syncing";
 type WorkspaceSaveStatus = "saved" | "saving" | "error";
@@ -91,7 +93,8 @@ const tabs: Array<{
   { key: "overview", label: "策略总览", icon: BarChart3 },
   { key: "lab", label: "策略实验室", icon: SlidersHorizontal },
   { key: "factors", label: "因子库", icon: LibraryBig },
-  { key: "signals", label: "信号跟踪", icon: BellRing }
+  { key: "signals", label: "信号跟踪", icon: BellRing },
+  { key: "pilot", label: "组合账本", icon: BookOpenCheck }
 ];
 
 function cloneStrategy<T extends StrategyConfig>(strategy: T): T {
@@ -127,11 +130,12 @@ function browserStorage(): StorageLike | null {
   if (typeof window === "undefined") {
     return null;
   }
-  return window.localStorage;
+  try { return window.localStorage; } catch { return null; }
 }
 
 function initialAccount(storage: StorageLike | null): AccountProfile {
-  return storage ? loadActiveAccount(storage) ?? localAccount : localAccount;
+  const saved = storage && loadActiveAccount(storage);
+  return saved && saved.provider !== "supabase" ? saved : localAccount;
 }
 
 function initialWorkspace(storage: StorageLike | null, account: AccountProfile) {
@@ -304,7 +308,8 @@ export function App() {
   const storage = useMemo(() => browserStorage(), []);
   const [account, setAccount] = useState<AccountProfile>(() => initialAccount(storage));
   const initial = useMemo(() => initialWorkspace(storage, account), [storage]);
-  const [activeTab, setActiveTab] = useState<TabKey>("overview");
+  const runId = typeof window === "undefined" ? null : new URLSearchParams(location.search).get("run");
+  const [activeTab, setActiveTab] = useState<TabKey>(runId || (typeof location !== "undefined" && location.search === "?pilot=1") ? "pilot" : "overview");
   const [strategies, setStrategies] = useState<StrategyConfig[]>(
     initial.strategies
   );
@@ -327,6 +332,9 @@ export function App() {
   const [cloudWorkspaceUserId, setCloudWorkspaceUserId] = useState<string | null>(null);
   const [workspaceSaveStatus, setWorkspaceSaveStatus] =
     useState<WorkspaceSaveStatus>("saved");
+  const session = useRef<{
+    owner: string; revision: number; writable: boolean; baseline: string;
+  } | null>(null);
   const cloudSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const generatedUrl = `${import.meta.env.BASE_URL}data/a-share-etf-bars.generated.json`;
   const weChatConfig = useMemo(
@@ -359,16 +367,19 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
 
+    if (activeTab === "pilot") return;
     let pending = false;
     const refresh = async () => {
       if (pending) return;
       pending = true;
       try {
-        const value = await loadGeneratedDataset(fetch, generatedUrl);
+        const value = import.meta.env.PROD
+          ? await loadPublishedDataset(fetch, import.meta.env.BASE_URL)
+          : await loadGeneratedDataset(fetch, generatedUrl);
         if (cancelled) return;
         if (value) {
           setDataset(current => current.source === value.source && current.generatedAt &&
-            current.generatedAt === value.generatedAt ? current : value);
+            current.digest === value.digest && current.generatedAt === value.generatedAt ? current : value);
           setDataLoadStatus("loaded");
         } else {
           setDataLoadStatus("failed");
@@ -385,9 +396,10 @@ export function App() {
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [generatedUrl]);
+  }, [generatedUrl, activeTab === 'pilot']);
 
   useEffect(() => {
+    if (activeTab === "pilot") return;
     let cancelled = false;
     let pending = false;
     const refresh = async () => {
@@ -408,7 +420,7 @@ export function App() {
       window.removeEventListener("focus", refresh);
       window.clearInterval(timer);
     };
-  }, []);
+  }, [activeTab === 'pilot']);
 
   useEffect(() => {
     if (!supabase) {
@@ -418,50 +430,19 @@ export function App() {
     let cancelled = false;
     setSupabaseStatus("syncing");
 
-    supabase.auth
-      .getSession()
-      .then(({ data, error }) => {
-        if (cancelled) {
-          return;
-        }
-
-        if (error) {
-          setSupabaseStatus("idle");
-          setAccountNotice(error.message);
-          return;
-        }
-
-        if (data.session?.user) {
-          void activateSupabaseUser(data.session.user);
-        } else {
-          setSupabaseStatus("idle");
-        }
-      })
-      .catch((error: unknown) => {
-        if (cancelled) {
-          return;
-        }
-        setSupabaseStatus("idle");
-        setAccountNotice(error instanceof Error ? error.message : "Supabase session 初始化失败");
-      });
-
-    const {
-      data: { subscription }
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.user) {
-        void activateSupabaseUser(session.user);
-        return;
-      }
-
-      if (event === "SIGNED_OUT") {
-        setSupabaseUserId(null);
-        setCloudWorkspaceUserId(null);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, current) => {
+      if (cancelled) return;
+      if (current?.user) {
+        if (session.current?.owner !== current.user.id) void activateSupabaseUser(current.user);
+      } else {
+        if (event === "SIGNED_OUT" && session.current) switchAccount(localAccount);
         setSupabaseStatus("idle");
       }
     });
 
     return () => {
       cancelled = true;
+      session.current = null;
       subscription.unsubscribe();
     };
   }, [supabase]);
@@ -516,64 +497,53 @@ export function App() {
   }, [weChatConfig]);
 
   useEffect(() => {
-    if (!storage) {
-      return;
-    }
-
-    saveActiveAccount(storage, account);
-    saveAccountWorkspace(storage, account.id, {
-      strategies,
-      activeStrategyId,
-      snapshots
-    });
-    if (account.provider !== "supabase") {
+    if (account.provider === "supabase") return;
+    try {
+      if (!storage) throw new Error();
+      saveActiveAccount(storage, account);
+      saveAccountWorkspace(storage, account.id, { strategies, activeStrategyId, snapshots });
       setWorkspaceSaveStatus("saved");
+    } catch {
+      setWorkspaceSaveStatus("error");
+      setAccountNotice("本地存储不可用，请导出副本");
     }
   }, [account, activeStrategyId, snapshots, storage, strategies]);
 
   useEffect(() => {
-    if (
-      !supabase ||
-      account.provider !== "supabase" ||
-      !supabaseUserId ||
-      cloudWorkspaceUserId !== supabaseUserId
-    ) {
+    const token = session.current;
+    if (!supabase || !token?.writable || account.id !== "supabase-" + token.owner ||
+        cloudWorkspaceUserId !== token.owner || supabaseUserId !== token.owner) return;
+    const content = JSON.stringify([strategies, snapshots]);
+    if (content === token.baseline) {
+      setWorkspaceSaveStatus("saved");
       return;
     }
-
-    let cancelled = false;
     setWorkspaceSaveStatus("saving");
     const saveTimer = window.setTimeout(() => {
-      cloudSaveQueue.current = cloudSaveQueue.current
-        .catch(() => undefined)
-        .then(() =>
-          saveSupabaseWorkspace(
+      cloudSaveQueue.current = cloudSaveQueue.current.then(async () => {
+        if (session.current !== token || !token.writable || content === token.baseline) return;
+        // Track the in-flight version so undoing an edit also queues a compensating save.
+        token.baseline = content;
+        try {
+          token.revision = await saveSupabaseWorkspace(
             supabase as unknown as SupabaseWorkspaceSaveClient,
-            supabaseUserId,
-            { strategies, activeStrategyId, snapshots }
-          )
-        );
-      cloudSaveQueue.current
-        .then(() => {
-          if (!cancelled) {
-            setWorkspaceSaveStatus("saved");
-          }
-        })
-        .catch((error: unknown) => {
-          if (cancelled) {
-            return;
-          }
+            token.owner, { strategies, activeStrategyId, snapshots }, token.revision
+          );
+          if (session.current === token) setWorkspaceSaveStatus("saved");
+        } catch (error) {
+          token.writable = false;
+          if (session.current !== token) return;
           setWorkspaceSaveStatus("error");
-          setAccountNotice(error instanceof Error ? error.message : "Supabase 策略保存失败");
-        });
+          setAccountNotice((error instanceof Error ? error.message : "同步失败") + "。已暂停写入，请导出副本再刷新。");
+        }
+      });
     }, 600);
 
     return () => {
-      cancelled = true;
       window.clearTimeout(saveTimer);
     };
   }, [
-    account.provider,
+    account.id,
     activeStrategyId,
     cloudWorkspaceUserId,
     snapshots,
@@ -587,8 +557,9 @@ export function App() {
     [activeStrategyId, strategies]
   );
 
-  const deferredConfig = useDeferredValue(config);
-  const deferredStrategies = useDeferredValue(strategies);
+  const deferred = useDeferredValue(useMemo(() => ({ account, config, strategies }), [account, config, strategies]));
+  const deferredConfig = deferred.account === account ? deferred.config : config;
+  const deferredStrategies = deferred.account === account ? deferred.strategies : strategies;
   const researchSelected = usesResearchSymbols(deferredConfig, deferredStrategies);
   const researchAllowed = deferredConfig.kind === "base" && deferredConfig.universeSelection?.mode !== "dynamic";
   const researchBlocked = researchSelected && (!researchAllowed || !research || !primaryDataset.latestDate ||
@@ -629,7 +600,7 @@ export function App() {
     [deferredConfig, dataset, deferredStrategies, openingHalts]
   );
   const calculationPending = config !== deferredConfig || strategies !== deferredStrategies;
-  const resultsPending = calculationPending || dataLoadStatus === "loading";
+  const resultsPending = activeTab !== "pilot" && (calculationPending || dataLoadStatus === "loading");
   const dataLatestDate = dataset.latestDate ?? result.latestSignal.date;
   const signalResult = useMemo(() => {
     if (!deferredConfig.backtestEndDate && (deferredConfig.kind === "composite" ||
@@ -650,31 +621,38 @@ export function App() {
     dataLoadStatus === "loaded" && !calculationPending, signalClock),
     [dataset, deferredConfig, signalResult, dataLoadStatus, calculationPending, signalClock, researchSelected]);
   const dataQuality = useMemo(
-    () => buildDataQualityReport(dataset.bars, dataset.profiles),
+    () => buildDataQualityReport(dataset.bars, dataset.profiles, dataset.tradingDates),
     [dataset]
   );
   const showBacktestReport = activeTab === "overview";
-  const robustness = useMemo(
-    () => showBacktestReport ? buildRobustnessReport({
-        bars: dataset.bars,
-        profiles: dataset.profiles,
-        config: deferredConfig,
-        strategyBook: deferredStrategies,
-        universeSnapshots: dataset.universeSnapshots, openingHalts
-      }) : undefined,
-    [showBacktestReport, dataset, deferredConfig, deferredStrategies, openingHalts]
-  );
-  const validation = useMemo(
-    () => showBacktestReport ? buildValidationReport({
-        bars: dataset.bars,
-        profiles: dataset.profiles,
-        config: deferredConfig,
-        strategyBook: deferredStrategies,
-        universeSnapshots: dataset.universeSnapshots, openingHalts,
-        result
-      }) : undefined,
-    [showBacktestReport, result, dataset, deferredConfig, deferredStrategies, openingHalts]
-  );
+  const diagnosticInput = useMemo(() => showBacktestReport && !resultsPending ? {
+    bars: dataset.bars, profiles: dataset.profiles, config: deferredConfig, strategyBook: deferredStrategies,
+    universeSnapshots: dataset.universeSnapshots, openingHalts, result
+  } : null, [showBacktestReport, resultsPending, dataset, deferredConfig, deferredStrategies, openingHalts, result]);
+  const [report,setReport] = useState<{
+    input: typeof diagnosticInput;
+    robustness?: ReturnType<typeof buildRobustnessReport>;
+    validation?: ReturnType<typeof buildValidationReport>;
+  }>();
+  useEffect(() => {
+    if (!diagnosticInput) return;
+    const input=diagnosticInput;
+    let worker: Worker | undefined;
+    try {
+      worker = new Worker(new URL("./core/diagnostics.worker.ts", import.meta.url), { type:"module" });
+      worker.onmessage = e => { setReport({input,...e.data}); worker?.terminate(); };
+      worker.onerror = () => { setReport({input}); worker?.terminate(); };
+      worker.postMessage(input);
+    } catch {
+      worker?.terminate();
+      setReport({input});
+    }
+    return () => worker?.terminate();
+  }, [diagnosticInput]);
+  const complete = report?.input === diagnosticInput;
+  const summary = complete ? "诊断未完成，请刷新重试" : "诊断计算中…";
+  const robustness = complete && report?.robustness || { cases:[], summary };
+  const validation = complete && report?.validation || { status:"unavailable" as const, splitDate:"", checks:[], summary };
   const isDemoDataset = dataset.source.startsWith("demo");
   const symbolCoverage =
     dataset.requestedSymbols?.length && dataset.succeededSymbols !== undefined
@@ -693,55 +671,46 @@ export function App() {
     setWorkspaceSaveStatus("saving");
     setSupabaseUserId(user.id);
     setCloudWorkspaceUserId(null);
-    if (user.email) {
-      setSupabaseEmail(user.email);
-    }
-
-    let nextWorkspace = storage
-      ? loadAccountWorkspace(storage, nextAccount.id)
-      : initialWorkspace(storage, nextAccount);
-
-    try {
-      const cloudWorkspace = await loadSupabaseWorkspace(
-        supabase as unknown as SupabaseWorkspaceLoadClient,
-        user.id
-      );
-      if (cloudWorkspace) {
-        nextWorkspace = cloudWorkspace;
-      }
-    } catch (error) {
-      setAccountNotice(error instanceof Error ? error.message : "Supabase 策略加载失败");
-    }
-
+    setSupabaseEmail(user.email ?? "");
+    setAccountNotice(null);
+    const token = { owner: user.id, writable: false, revision: 0, baseline: "" };
+    session.current = token;
+    const empty = initialWorkspace(null, nextAccount);
     setAccount(nextAccount);
+    setStrategies(empty.strategies);
+    setActiveStrategyId(empty.activeStrategyId);
+    setSnapshots([]);
+    let nextWorkspace = empty;
+    try {
+      const cloud = await loadSupabaseWorkspace(
+        supabase as unknown as SupabaseWorkspaceLoadClient, user.id
+      );
+      if (session.current !== token) return;
+      nextWorkspace = cloud ?? initialWorkspace(storage, nextAccount);
+      token.revision = cloud?.revision ?? 0;
+      token.baseline = JSON.stringify([nextWorkspace.strategies, nextWorkspace.snapshots]);
+      token.writable = true;
+      setCloudWorkspaceUserId(user.id);
+      setWorkspaceSaveStatus("saved");
+    } catch (error) {
+      if (session.current !== token) return;
+      setAccountNotice((error instanceof Error ? error.message : "加载失败") + "。仅临时使用，已禁云写。");
+      setWorkspaceSaveStatus("error");
+    }
     setStrategies(nextWorkspace.strategies);
     setActiveStrategyId(nextWorkspace.activeStrategyId);
     setSnapshots(nextWorkspace.snapshots);
-    setActiveTab("lab");
-    setCloudWorkspaceUserId(user.id);
+    setActiveTab(current => current === "pilot" ? current : "lab");
     setSupabaseStatus("idle");
-
-    if (storage) {
-      saveActiveAccount(storage, nextAccount);
-      saveAccountWorkspace(storage, nextAccount.id, nextWorkspace);
-    }
-  }
-
-  function persistCurrentWorkspace() {
-    if (!storage) {
-      return;
-    }
-
-    saveAccountWorkspace(storage, account.id, {
-      strategies,
-      activeStrategyId,
-      snapshots
-    });
   }
 
   function switchAccount(nextAccount: AccountProfile) {
-    persistCurrentWorkspace();
-
+    session.current = null;
+    setCloudWorkspaceUserId(null);
+    setSupabaseUserId(null);
+    setSupabaseEmail("");
+    setAccountNotice(null);
+    setSupabaseStatus("idle");
     const nextWorkspace = storage
       ? loadAccountWorkspace(storage, nextAccount.id)
       : initialWorkspace(storage, nextAccount);
@@ -753,18 +722,13 @@ export function App() {
     setActiveTab("lab");
     setWorkspaceSaveStatus("saved");
 
-    if (storage) {
-      saveActiveAccount(storage, nextAccount);
-    }
   }
 
   async function signOutSupabaseSession() {
     if (supabase && supabaseUserId) {
-      await supabase.auth.signOut();
+      const { error } = await supabase.auth.signOut({ scope: "local" });
+      if (error) setAccountNotice("云会话退出失败，请重试");
     }
-    setSupabaseUserId(null);
-    setCloudWorkspaceUserId(null);
-    setSupabaseStatus("idle");
   }
 
   async function loginWithSupabaseEmail() {
@@ -783,7 +747,7 @@ export function App() {
     const redirectTo =
       typeof window === "undefined"
         ? undefined
-        : `${window.location.origin}${window.location.pathname}`;
+        : `${window.location.origin}${window.location.pathname}${runId ? "?run=" + encodeURIComponent(runId) : ""}`;
     const { error } = await supabase.auth.signInWithOtp({
       email,
       options: redirectTo ? { emailRedirectTo: redirectTo } : undefined
@@ -805,10 +769,6 @@ export function App() {
   }
 
   function logoutAccount() {
-    persistCurrentWorkspace();
-    if (storage) {
-      clearActiveAccount(storage);
-    }
     void signOutSupabaseSession();
     switchAccount(localAccount);
   }
@@ -904,7 +864,7 @@ export function App() {
       result,
       dataGeneratedAt: dataset.generatedAt,
       includeFillLedger,
-      dataSource: dataset.source,
+      dataSource: dataset.source + " | engine:v2.1 | sha256:" + (dataset.digest ?? "unversioned"),
       dataLatestDate
     });
   }
@@ -930,6 +890,7 @@ export function App() {
   }
 
   function navigateTo(tab: TabKey) {
+    if (runId && tab !== "pilot") window.history.replaceState({}, "", location.pathname);
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: "instant" });
   }
@@ -943,7 +904,7 @@ export function App() {
             <p className="subtitle">策略研究 · 回测 · 信号跟踪</p>
           </div>
           <div className="top-band__side">
-            <div className="status-stack" aria-label="策略状态">
+            {activeTab !== "pilot" && <div className="status-stack" aria-label="策略状态">
               <span className={isDemoDataset ? "status-chip status-chip--warn" : "status-chip"}>
                 <Database size={16} />
                 {dataLoadStatus === "loading" ? "加载行情中" : `数据截至 ${dataLatestDate}`}
@@ -952,7 +913,7 @@ export function App() {
                 {isDemoDataset ? "演示数据" : "真实行情"}
               </span>
               <span className="status-chip status-chip--secondary">ETF {symbolCoverage}</span>
-            </div>
+            </div>}
             <AccountPanel
               account={account}
               isOAuthConfigured={isWeChatOAuthConfigured}
@@ -970,11 +931,14 @@ export function App() {
         </div>
       </header>
 
-      {dataLoadStatus === "loaded" && dataset.discoveryMode === "cached" && (
+      {activeTab !== "pilot" && dataLoadStatus === "loaded" && dataset.discoveryMode === "cached" && (
         <div className="data-source-notice" role="status">动态母池沿用缓存；已有标的行情覆盖与候选发现是两回事。</div>
       )}
-      <DataSourceNotice generatedUrl={generatedUrl} loadStatus={dataLoadStatus} latestDate={dataLatestDate}
-        nextTradingDate={dataset.nextTradingDate} failedSymbolCount={Object.keys(dataset.failedSymbols ?? {}).length} />
+      {activeTab !== "pilot" && <DataSourceNotice generatedUrl={generatedUrl} loadStatus={dataLoadStatus} latestDate={dataLatestDate}
+        nextTradingDate={dataset.nextTradingDate} failedSymbolCount={Object.keys(dataset.failedSymbols ?? {}).length} />}
+      {workspaceSaveStatus === "error" && <a download="workspace-recovery.json"
+        href={"data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify({ strategies, activeStrategyId, snapshots }))}>
+        导出当前副本</a>}
       {accountNotice && (
         <div className="data-source-notice" role="status">
           <AlertTriangle size={16} />
@@ -982,7 +946,7 @@ export function App() {
         </div>
       )}
 
-      {researchSelected && (
+      {activeTab !== "pilot" && researchSelected && (
         <div className="data-source-notice" role="status">
           {!researchAllowed ? "独立研究标的只支持基础策略的固定 ETF 池。"
             : researchBlocked ? "独立研究行情或主行情未加载，本次不生成回测。"
@@ -997,14 +961,14 @@ export function App() {
         </div>
       )}
       <div className="workspace-navigation">
-        <StrategySwitcher strategies={strategies} config={config} onSelect={setActiveStrategyId}
+        {!(activeTab === "pilot" && runId) && <><StrategySwitcher strategies={strategies} config={config} onSelect={setActiveStrategyId}
           onEdit={() => navigateTo("lab")} onCreateBase={createBaseStrategy}
           onCreateComposite={createCompositeStrategy} onDuplicate={duplicateActiveStrategy}
           onDelete={deleteActiveStrategy} />
         <div className="tab-bar" aria-label="四资产研究范例">
           <button className="tab-button" type="button" onClick={() => openResearchPreset(0)}>全天候固定配置</button>
           <button className="tab-button" type="button" onClick={() => openResearchPreset(1)}>四资产动量轮动</button>
-        </div>
+        </div></>}
         <nav className="tab-bar" aria-label="平台导航">
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -1064,6 +1028,17 @@ export function App() {
           />
         )}
         {activeTab === "factors" && <FactorLibrary config={config} />}
+        {activeTab === "pilot" && <Pilot key={account.id} client={supabase} owner={cloudWorkspaceUserId}
+          config={config} runId={runId}
+          revision={workspaceSaveStatus === "saved" && session.current?.writable &&
+            session.current.baseline === JSON.stringify([strategies,snapshots]) ? session.current.revision : null}
+          preset={()=>{
+            const next:BaseStrategyConfig = {...cloneStrategy(defaultStrategy),id:uniqueId("pilot"),
+              name:"20 日涨幅轮动",description:"固定池等权 · 20 日涨幅",filters:[],
+              rotationRules:structuredClone(defaultRotationRules)};
+            setStrategies(items=>[...items,next]);
+            setActiveStrategyId(next.id);
+          }}/>}
         {activeTab === "signals" && <SignalPanel result={signalResult} readiness={readiness} />}
         </div>
       </div>

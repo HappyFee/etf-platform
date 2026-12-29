@@ -9,7 +9,36 @@ export const defaultRotationRules: RotationRules = {
 
 const returnTolerance = 1e-10;
 
+// Weighted log-price regression. Use the same weights for the fit and its R-squared.
+export function trendQuality(prices: number[]) {
+  const n = prices.length;
+  if (n < 3 || !prices.every(p => Number.isFinite(p) && p > 0)) return null;
+  const logs = prices.map(price => Math.log(price / prices[0]));
+  const weight = (i: number) => 1 + i / (n - 1);
+  const sum = 1.5 * n;
+  const meanX = logs.reduce((acc, _, i) => acc + weight(i) * i, 0) / sum;
+  const meanY = logs.reduce((acc, y, i) => acc + weight(i) * y, 0) / sum;
+  let xx = 0, xy = 0, yy = 0;
+  logs.forEach((y, i) => {
+    const x = i - meanX;
+    xx += weight(i) * x * x;
+    xy += weight(i) * x * (y - meanY);
+    yy += weight(i) * (y - meanY) ** 2;
+  });
+  const rSquared = yy === 0 ? 0 : Math.min(1, xy ** 2 / (xx * yy));
+  const trendScore = Math.expm1(252 * xy / xx) * rSquared;
+  return Number.isFinite(trendScore) ? { trendScore, rSquared } : null;
+}
+
+type RankInput = Pick<EvaluationRow, "symbol" | "periodReturn" | "trendScore">;
+export function compareRotation(a: RankInput, b: RankInput) {
+  const gap = (b.trendScore ?? b.periodReturn!) - (a.trendScore ?? a.periodReturn!);
+  return gap || a.symbol.localeCompare(b.symbol);
+}
+
 export function rotationRulesError(rules: RotationRules): string | undefined {
+  if (rules.ranking !== undefined && !["return", "trend"].includes(rules.ranking)) return "排序方式无效。";
+  if (rules.ranking === "trend" && rules.window < 2) return "趋势窗口至少需要两个交易日。";
   if (!Number.isSafeInteger(rules.window) || rules.window < 1) return "涨幅窗口必须是正整数。";
   if (!Number.isSafeInteger(rules.buy?.rankFrom) || rules.buy.rankFrom < 1 ||
     !Number.isSafeInteger(rules.buy?.rankTo) || rules.buy.rankTo < rules.buy.rankFrom) {
