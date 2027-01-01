@@ -60,7 +60,7 @@ PROFILE_NAMES = {
 }
 
 
-ETF_CODE_PATTERN = re.compile(r"^(?:15|51|52|56|58)\d{4}$")
+ETF_CODE_PATTERN = re.compile(r"^(?:15|51|52|53|55|56|58)\d{4}$")
 UNSUPPORTED_PRODUCT_PATTERN = re.compile(
     r"(?:LOF|REIT|分级|杠杆|反向|两倍|2倍|三倍|3倍|联接)", re.IGNORECASE
 )
@@ -222,16 +222,25 @@ def atomic_write_json(output: Path, payload: dict[str, Any]) -> None:
             temporary.unlink()
 
 
-def resolve_mother_pool(args: argparse.Namespace, existing: dict[str, Any]) -> tuple[list[str], list[DiscoveredEtf], str]:
+def resolve_mother_pool(args: argparse.Namespace, existing: dict[str, Any], expected_date: str | None = None, report: dict[str, Any] | None = None, force_cached: bool = False) -> tuple[list[str], list[DiscoveredEtf], str]:
     pinned = args.symbols if args.symbols is not None else DEFAULT_SYMBOLS
     if not args.discover:
         return unique_symbols(pinned), [], "fixed"
-    last_error: Exception | None = None
-    for attempt in range(max(1, args.retries + 1)):
+    last_error: Exception | None = RuntimeError("new pool history failed; using previous pool") if force_cached else None
+    for attempt in range(0 if force_cached else max(1, args.retries + 1)):
         try:
-            discovered = discover_etfs()
+            verification: dict[str, Any] = {}
+            discovered = discover_etfs(expected_date or "", existing.get("discoveryVerification") or {}, verification)
+            if len(discovered) < math.ceil(args.discover_limit * 1.3):
+                raise ValueError("ETF discovery ranking is too short")
+            if not set(pinned) <= {item.symbol for item in discovered}:
+                raise ValueError("ETF discovery missing a pinned candidate")
             symbols = select_discovered_symbols(discovered, args.discover_limit, pinned,
                                                  existing.get("requestedSymbols", []) or [])
+            if len(symbols) != args.discover_limit:
+                raise ValueError("ETF discovery did not yield the configured pool size")
+            if report is not None:
+                report["discoveryVerification"] = verification
             return symbols, discovered, "live"
         except Exception as exc:
             last_error = exc
@@ -244,6 +253,11 @@ def resolve_mother_pool(args: argparse.Namespace, existing: dict[str, Any]) -> t
     if not cached:
         raise RuntimeError(f"ETF discovery failed and no valid cached mother pool exists: {last_error}")
     log(f"::warning::ETF discovery unavailable; refreshing the last valid mother pool ({len(cached)} symbols): {last_error}")
+    if report is not None:
+        report.setdefault("discoveryError", str(last_error))
+        report.pop("discoveryVerification", None)
+        if existing.get("discoveryVerification"):
+            report["discoveryVerification"] = existing["discoveryVerification"]
     return unique_symbols([*cached, *pinned]), [], "cached"
 
 
@@ -297,36 +311,162 @@ def clean_text(value: object, default: str = "") -> str:
     return text if text and text.lower() != "nan" else default
 
 
-def discover_etfs() -> list[DiscoveredEtf]:
-    try:
-        import akshare as ak  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError("akshare is required: pip install akshare pandas") from exc
+# Exchange inventory + date-verified full-market quote ranking. Never infer
+# current membership from a nonempty / partially returned quote response.
+SH_ETF_URL = "https://query.sse.com.cn/sseQuery/commonSoaQuery.do"
+SZ_ETF_META = "https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=fund_etf&TABKEY=tab1&PAGENO=1"
+SZ_ETF_XLSX = "https://www.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID=fund_etf&TABKEY=tab1"
+QUOTE_BATCH_SIZE = 80
+# Initial independent exchange inventory audit: 2026-12-31, 979 SH / 789 SZ.
+# Conservative failure if a source suddenly reports a much smaller universe.
+DISCOVERY_FLOORS = {"SH": 881, "SZ": 710}
 
-    frame = ak.fund_etf_spot_em()
-    required_columns = ["代码", "名称", "成交额"]
-    missing = [column for column in required_columns if column not in frame.columns]
-    if missing:
-        raise ValueError(f"ETF discovery missing expected columns: {missing}")
 
-    discovered: dict[str, DiscoveredEtf] = {}
-    for record in frame.to_dict("records"):
-        symbol = normalize_symbol(record["代码"])
-        name = clean_text(record["名称"], symbol)
-        if not ETF_CODE_PATTERN.fullmatch(symbol) or UNSUPPORTED_PRODUCT_PATTERN.search(name):
+def discovery_get(url: str, referer: str) -> bytes:
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
+    with urlopen(req, timeout=25) as response:
+        data = response.read(8_000_001)
+    if not data or len(data) > 8_000_000:
+        raise ValueError("Empty or oversized discovery response")
+    return data
+
+
+def sh_etf_inventory(expected_date: str) -> dict[str, str]:
+    inventory: dict[str, str] = {}
+    total = None
+    page = 1
+    while True:
+        params = {"isPagination": "true", "pageHelp.pageSize": 2000, "pageHelp.pageNo": page,
+                  "pageHelp.beginPage": page, "pageHelp.endPage": page, "pageHelp.cacheSize": 1,
+                  "pagecache": "false", "sqlId": "FUND_LIST", "fundType": "00"}
+        data = json.loads(discovery_get(SH_ETF_URL + "?" + urlencode(params), "https://www.sse.com.cn/"))
+        meta, rows = data["pageHelp"], data["result"]
+        if data.get("actionErrors") or not isinstance(rows, list):
+            raise ValueError("SSE inventory response invalid")
+        if total is None:
+            total = int(meta["total"])
+        if int(meta["total"]) != total or int(meta["pageNo"]) != page or not rows:
+            raise ValueError("SSE inventory pagination inconsistent")
+        for row in rows:
+            symbol, name = str(row["fundCode"]), str(row["secNameFull"]).strip()
+            listed = str(row["listingDate"])
+            if not re.fullmatch(r"5\d{5}", symbol) or not name or row["fundType"] != "00":
+                raise ValueError("SSE inventory contains an invalid ETF")
+            if not re.fullmatch(r"\d{8}", listed) or symbol in inventory:
+                raise ValueError("SSE listing date or duplicate code invalid")
+            if date.fromisoformat(f"{listed[:4]}-{listed[4:6]}-{listed[6:]}").isoformat() > expected_date:
+                raise ValueError(f"SSE listing {symbol} is later than the requested session")
+            inventory[symbol] = name
+        if page == int(meta["pageCount"]):
+            break
+        if page >= 10:
+            raise ValueError("SSE inventory exceeds bounded pagination")
+        page += 1
+    if len(inventory) != total:
+        raise ValueError("SSE inventory count mismatch")
+    return inventory
+
+
+def parse_sz_inventory_xlsx(body: bytes, expected_count: int) -> dict[str, str]:
+    from io import BytesIO
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with ZipFile(BytesIO(body)) as book:
+        root = ET.fromstring(book.read("xl/worksheets/sheet1.xml"))
+        shared = []
+        if "xl/sharedStrings.xml" in book.namelist():
+            shared = ["".join(t.text or "" for t in i.findall(".//m:t", ns))
+                      for i in ET.fromstring(book.read("xl/sharedStrings.xml")).findall("m:si", ns)]
+    def cell_value(cell: Any) -> str:
+        if cell.get("t") == "inlineStr":
+            return "".join(t.text or "" for t in cell.findall(".//m:t", ns))
+        value = cell.findtext("m:v", "", ns)
+        return shared[int(value)] if cell.get("t") == "s" else value
+    inventory: dict[str, str] = {}
+    rows = root.findall(".//m:row", ns)
+    for index, row in enumerate(rows):
+        cells = {re.sub(r"\d+$", "", c.get("r", "")): cell_value(c).strip()
+                 for c in row.findall("m:c", ns)}
+        if index == 0:
+            if cells.get("A") != "证券代码" or cells.get("B") != "证券简称":
+                raise ValueError("SZSE inventory header mismatch")
             continue
-        candidate = DiscoveredEtf(
-            symbol=symbol,
-            name=name,
-            amount=max(0, finite_number(record["成交额"])),
-        )
-        previous = discovered.get(symbol)
-        if previous is None or candidate.amount > previous.amount:
-            discovered[symbol] = candidate
+        symbol, name = cells.get("A", ""), cells.get("B", "")
+        if not re.fullmatch(r"15\d{4}", symbol) or not name or symbol in inventory:
+            raise ValueError("SZSE inventory invalid or duplicate ETF")
+        inventory[symbol] = name
+    if len(inventory) != expected_count:
+        raise ValueError("SZSE inventory count mismatch")
+    return inventory
 
-    if not discovered:
-        raise ValueError("ETF discovery returned no supported exchange-traded funds")
-    return sorted(discovered.values(), key=lambda item: (-item.amount, item.symbol))
+
+def sz_etf_inventory(expected_date: str) -> dict[str, str]:
+    referer = "https://fund.szse.cn/marketdata/etf/"
+    def metadata() -> tuple[int, tuple[str, ...]]:
+        response = json.loads(discovery_get(SZ_ETF_META, referer))
+        report = response[0]
+        meta = report["metadata"]
+        if meta["catalogid"] != "fund_etf" or meta["subname"] != expected_date or int(meta["pageno"]) != 1:
+            raise ValueError("SZSE inventory is not for the requested session")
+        keys = tuple(re.search(r"<u>(15\d{4})</u>", row["sys_key"]).group(1) for row in report["data"])
+        return int(meta["recordcount"]), keys
+    count, first = metadata()
+    inventory = parse_sz_inventory_xlsx(discovery_get(SZ_ETF_XLSX, referer), count)
+    if not set(first) <= inventory.keys() or metadata() != (count, first):
+        raise ValueError("SZSE inventory changed during download")
+    return inventory
+
+
+def parse_tencent_discovery_quotes(body: str, requested: set[str], expected_date: str) -> dict[str, float]:
+    quotes: dict[str, float] = {}
+    session = expected_date.replace("-", "")
+    for code, raw in re.findall(r'v_([a-z]{2}\d{6})="([^"]*)"', body):
+        fields = raw.split("~")
+        if code not in requested or code in quotes or len(fields) <= 61:
+            raise ValueError("Duplicate, unexpected or malformed Tencent quote")
+        stamp = fields[30]
+        if fields[2] != code[2:] or fields[61] != "ETF" or not re.fullmatch(r"\d{14}", stamp):
+            raise ValueError("Tencent quote identity mismatch")
+        if stamp[:8] != session or stamp[8:] < "150000":
+            raise ValueError(f"Tencent quote {code} is stale or not a closing snapshot: {stamp}")
+        trade = fields[35].split("/")
+        if len(trade) != 3:
+            raise ValueError("Tencent turnover field invalid")
+        volume, amount, amount_check = float(trade[1]), float(trade[2]), float(fields[57]) * 10000
+        if not all(math.isfinite(v) and v >= 0 for v in (volume, amount, amount_check)):
+            raise ValueError("Tencent turnover invalid")
+        if abs(amount - amount_check) > 2 or int(volume) != volume or (volume == 0) != (amount == 0):
+            raise ValueError("Tencent turnover unit or volume mismatch")
+        quotes[code] = amount
+    if quotes.keys() != requested:
+        raise ValueError(f"Tencent quote coverage incomplete: {len(quotes)}/{len(requested)}")
+    return quotes
+
+
+def discover_etfs(expected_date: str, previous: dict[str, Any], diagnostics: dict[str, Any]) -> list[DiscoveredEtf]:
+    sh, sz = sh_etf_inventory(expected_date), sz_etf_inventory(expected_date)
+    counts = {"SH": len(sh), "SZ": len(sz)}
+    for exchange, count in counts.items():
+        prior = previous.get("exchangeCounts", {}).get(exchange, 0)
+        if count < max(DISCOVERY_FLOORS[exchange], math.ceil(prior * .9)):
+            raise ValueError(f"{exchange} ETF inventory unexpectedly small: {count}")
+    if sh.keys() & sz.keys():
+        raise ValueError("ETF code appears on both exchanges")
+    inventory = {"sh" + code: name for code, name in sh.items()} | {"sz" + code: name for code, name in sz.items()}
+    codes = sorted(inventory)
+    quotes: dict[str, float] = {}
+    for index in range(0, len(codes), QUOTE_BATCH_SIZE):
+        batch = codes[index:index + QUOTE_BATCH_SIZE]
+        body = discovery_get("https://qt.gtimg.cn/q=" + ",".join(batch), "https://finance.qq.com/").decode("gb18030")
+        quotes.update(parse_tencent_discovery_quotes(body, set(batch), expected_date))
+    discovered = [DiscoveredEtf(code[2:], name, quotes[code]) for code, name in inventory.items()
+                  if ETF_CODE_PATTERN.fullmatch(code[2:]) and not UNSUPPORTED_PRODUCT_PATTERN.search(name)
+                  and quotes[code] > 0]
+    diagnostics.update({"source": "sse-szse-inventory+tencent-closing-quotes",
+                        "date": expected_date, "exchangeCounts": counts,
+                        "quotedCount": len(quotes), "eligibleCount": len(discovered)})
+    return sorted(discovered, key=lambda item: (-item.amount, item.symbol))
 
 
 def select_discovered_symbols(
@@ -362,7 +502,7 @@ def infer_category(name: str, tracking_index: str, fund_type: str = "") -> str:
     text = f"{name} {tracking_index} {fund_type}"
     category_keywords = [
         ("货币", ("货币", "日利", "添益", "保证金")),
-        ("债券", ("债", "政金", "国开", "信用")),
+        ("债券", ("债", "政金", "国开", "信用", "短融")),
         ("商品", ("黄金", "白银", "豆粕", "商品", "能源化工")),
         ("海外", ("QDII", "纳指", "标普", "恒生", "港股", "日经", "德国", "法国")),
         ("消费", ("消费", "食品", "酒", "家电", "旅游")),
@@ -1000,7 +1140,7 @@ def profile_payload(profile: EtfProfile) -> dict[str, Any]:
     return {key: value for key, value in asdict(profile).items() if value is not None}
 
 
-def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
+def run_refresh(args: argparse.Namespace, report: dict[str, Any], force_cached: bool = False) -> None:
     if not 0 < args.min_success_ratio <= 1:
         raise ValueError("min-success-ratio must be between 0 (exclusive) and 1")
     expected_date = expected_session_date(args.end)
@@ -1029,7 +1169,7 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
     ]
     existing_profile_by_symbol = {profile.symbol: profile for profile in existing_profiles}
 
-    requested_symbols, discovered, discovery_mode = resolve_mother_pool(args, existing_payload)
+    requested_symbols, discovered, discovery_mode = resolve_mother_pool(args, existing_payload, expected_date, report, force_cached)
     report["discoveryMode"] = discovery_mode
     report["requestedSymbols"] = requested_symbols
     discovered_by_symbol = {item.symbol: item for item in discovered}
@@ -1107,6 +1247,17 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
         "providers": providers_used,
         "freshRatio": success_ratio,
     })
+    if discovery_mode == "live":
+        incoming = set(requested_symbols) - set(existing_payload.get("requestedSymbols", []))
+        if incoming - set(refreshed_symbols):
+            reason = "New ETF candidates lack verified history: " + ",".join(sorted(incoming - set(refreshed_symbols)))
+            if existing_payload.get("requestedSymbols"):
+                report["discoveryError"] = reason
+                report["rejectedCandidateSymbols"] = sorted(incoming - set(refreshed_symbols))
+                log("::warning::" + reason + "; refreshing previous pool instead")
+                return run_refresh(args, report, force_cached=True)
+            raise RuntimeError(reason + "; no prior pool exists")
+
     if not merged_bars or success_ratio < args.min_success_ratio:
         raise RuntimeError(
             "ETF data refresh failed: "
@@ -1146,6 +1297,7 @@ def run_refresh(args: argparse.Namespace, report: dict[str, Any]) -> None:
         "expectedLatestDate": expected_date,
         "nextTradingDate": next_trading_date,
         "discoveryMode": discovery_mode,
+        "discoveryVerification": report.get("discoveryVerification"),
         "freshRatio": success_ratio,
         "providers": providers_used,
         "priceAdjustment": args.adjust,
